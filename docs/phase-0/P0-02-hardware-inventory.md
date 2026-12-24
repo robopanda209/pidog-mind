@@ -5,7 +5,7 @@
 | Phase | 0 — Foundation |
 | Task | P0-02 Raspberry Pi 4 Performance Benchmarks |
 | Date | 2026-12-23 |
-| Tooling revision | P0-02 corrections CR-01 through CR-08 |
+| Tooling revision | P0-02 corrections CR-01 through CR-12 |
 | Application source modified | No |
 | Physical movement commanded | No |
 | `Pidog()` instantiated | No |

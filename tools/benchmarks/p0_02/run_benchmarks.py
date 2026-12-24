@@ -117,6 +117,9 @@ def run_one(
     scheduler = SchedulerProbe(clock=clock)
     sampler = sampler_factory()
     series: list[dict[str, Any]] = []
+    measure_elapsed_s = None
+    delay_samples: list[float] = []
+    leftovers: list[str] = []
 
     def cleanup() -> list[str]:
         leftovers = []
@@ -149,16 +152,38 @@ def run_one(
         series = []
         scheduler = SchedulerProbe(clock=clock)
         scheduler.start()
-        measure_end = clock() + duration_s
+        measure_started = clock()
+        measure_end = measure_started + duration_s
         while clock() < measure_end:
             series.append(_monitor(sampler, missing_policy))
-            sleeper(1.0)
+            remaining = measure_end - clock()
+            if remaining > 0:
+                sleeper(min(1.0, remaining))
+        measure_elapsed_s = clock() - measure_started
+        for item in workloads:
+            freezer = getattr(item, "freeze_measurement", None)
+            if callable(freezer):
+                freezer()
+        delay_samples = scheduler.stop()
     except SafetyError as exc:
         aborted = True
         abort_reason = str(exc)
+        measure_elapsed_s = None
+        delay_samples = scheduler.stop()
+        for item in workloads:
+            freezer = getattr(item, "freeze_measurement", None)
+            if callable(freezer):
+                freezer()
     except KeyboardInterrupt:
         aborted = True
         abort_reason = "keyboard interrupt"
+        measure_elapsed_s = None
+        delay_samples = scheduler.stop()
+        for item in workloads:
+            freezer = getattr(item, "freeze_measurement", None)
+            if callable(freezer):
+                freezer()
+        leftovers = cleanup()
         raise
     finally:
         leftovers = cleanup()
@@ -172,7 +197,6 @@ def run_one(
                 snap["status"] = "failed"
                 snap["unexpected_termination"] = True
     status = classify_scenario([snap["status"] for snap in snapshots], aborted=aborted)
-    delay_samples = list(scheduler.samples_ms)
     return {
         "scenario": scenario,
         "name": SCENARIOS[scenario],
@@ -180,6 +204,7 @@ def run_one(
         "abort_reason": abort_reason,
         "duration_s": duration_s,
         "stabilize_s": stabilize_s,
+        "measurement_elapsed_s": measure_elapsed_s,
         "tool_version": TOOL_VERSION,
         "metrics": sampler.summary(),
         "time_series": series,
@@ -230,7 +255,8 @@ def main() -> int:
         "missing_telemetry_policy": "abort",
     }
     store = ResultStore(args.out, run_id=args.run_id, config=config)
-    interrupted = False
+    final_status = "completed"
+    exit_code = 0
     try:
         for scenario in scenarios:
             repeats = args.repeats if scenario in {"J", "K", "L"} else 1
@@ -240,22 +266,26 @@ def main() -> int:
                 store.save_scenario(result)
                 print(f"{scenario} repeat {repeat}: {result['status']}")
                 if not result.get("workers_released", True):
+                    final_status = "aborted"
+                    exit_code = 3
                     store.write_manifest(status="aborted", extra={"reason": result.get("abort_reason")})
                     print("Aborting remaining scenarios because workers were not released", file=sys.stderr)
-                    return 3
+                    return exit_code
                 if result["status"] == "aborted":
+                    final_status = "aborted"
+                    exit_code = 4
                     store.write_manifest(status="aborted", extra={"reason": result.get("abort_reason")})
-                    return 4
+                    return exit_code
     except KeyboardInterrupt:
-        interrupted = True
+        final_status = "interrupted"
+        exit_code = 130
         store.write_manifest(status="interrupted")
         print("Interrupted; partial results preserved in", store.run_dir, file=sys.stderr)
-        return 130
+        return exit_code
     finally:
-        if not interrupted:
-            store.write_manifest(status="completed")
+        store.write_manifest(status=final_status)
     print(f"wrote {store.run_dir}")
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

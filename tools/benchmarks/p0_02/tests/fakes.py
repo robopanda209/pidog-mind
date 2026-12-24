@@ -50,7 +50,13 @@ class SeqCamera(CameraBackend):
             self.seq += 1
         frame = f"frame-{self.seq}"
         params = {"hdf_flag": self.mode == "face" and self.detect, "odf_flag": self.mode == "person" and self.detect, "human_n": 0, "object_n": 0}
-        return {"frame": frame, "seq": self.seq if self.unique else 1, "timestamp": time.monotonic(), "params": params, "objects": []}
+        return {
+            "frame": frame,
+            "seq": self.seq if self.unique else 1,
+            "timestamp": time.monotonic(),
+            "params": params,
+            "objects": [],
+        }
 
     def detection_active(self, mode: str) -> bool:
         return self.detect

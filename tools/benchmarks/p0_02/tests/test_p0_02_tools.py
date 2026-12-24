@@ -255,6 +255,88 @@ def test_scratch_database_protection(tmp_path: Path):
     assert not sqlite.path.exists()
 
 
+def test_aborted_manifest_is_not_rewritten_completed(tmp_path: Path, monkeypatch):
+    import sys
+
+    import run_benchmarks as rb
+
+    monkeypatch.setattr(rb, "assert_raspberry_pi_4", lambda: "Raspberry Pi 4 Model B Rev 1.4")
+    monkeypatch.setattr(rb, "assert_no_forbidden_modules_loaded", lambda: None)
+    monkeypatch.setattr(
+        rb,
+        "run_one",
+        lambda *args, **kwargs: {
+            "scenario": "A",
+            "status": "aborted",
+            "abort_reason": "telemetry unavailable",
+            "workers_released": True,
+        },
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_benchmarks.py", "--scenario", "A", "--out", str(tmp_path), "--run-id", "abort-run"],
+    )
+    assert rb.main() == 4
+    manifest = json.loads((tmp_path / "abort-run" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "aborted"
+
+
+def test_frozen_camera_feed_is_not_measured(tmp_path: Path):
+    result = run_one(
+        "B",
+        duration_s=0.25,
+        stabilize_s=0.05,
+        workdir=tmp_path,
+        factories={"camera": lambda mode: CameraWorkload(mode, backend=DuplicateCamera())},
+        sampler_factory=FakeSampler,
+        sleeper=lambda _s: None,
+    )
+    camera = result["workloads"][0]
+    assert camera["frozen_feed"] is True
+    assert camera["status"] == "failed"
+    assert result["status"] == "failed"
+
+
+def test_person_detection_latency_unavailable_without_completion_signal():
+    camera = CameraWorkload("person", backend=SeqCamera())
+    camera.start()
+    camera.reset_measurement()
+    import time
+
+    time.sleep(0.12)
+    camera.freeze_measurement()
+    camera.stop()
+    snap = camera.snapshot()
+    assert snap["unique_frames"] > 1
+    assert snap["detection_verified"] is True
+    assert snap["detection_latency_available"] is False
+    assert snap["detection_latency_ms"] is None
+
+
+def test_cleanup_time_is_excluded_from_camera_fps(tmp_path: Path):
+    class SlowCloseCamera(SeqCamera):
+        def close(self) -> None:
+            import time
+
+            time.sleep(0.35)
+            super().close()
+
+    result = run_one(
+        "B",
+        duration_s=0.25,
+        stabilize_s=0.0,
+        workdir=tmp_path,
+        factories={"camera": lambda mode: CameraWorkload(mode, backend=SlowCloseCamera())},
+        sampler_factory=FakeSampler,
+    )
+    elapsed = result["measurement_elapsed_s"]
+    camera_elapsed = result["workloads"][0]["measurement_elapsed_s"]
+    assert elapsed is not None and elapsed < 0.45
+    assert camera_elapsed is not None and camera_elapsed < 0.45
+    assert result["workloads"][0]["unique_processed_fps"] is not None
+
+
 def test_dashboard_uses_synthetic_payloads():
     dash = DashboardWorkload(interval_s=0.05, include_image=True)
     dash.start()

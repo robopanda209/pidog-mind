@@ -54,6 +54,8 @@ class Workload:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._started = False
+        self._measuring = False
+        self._frozen = False
 
     def start(self) -> None:
         self._started = True
@@ -62,6 +64,12 @@ class Workload:
         self.runtime_failures = []
         self.success_count = 0
         self.unexpected_termination = False
+        self._measuring = True
+        self._frozen = False
+
+    def freeze_measurement(self) -> None:
+        self._measuring = False
+        self._frozen = True
 
     def stop(self) -> None:
         self._stop.set()
@@ -206,9 +214,13 @@ class CameraWorkload(Workload):
         self.capture_fps_available = False
         self.dropped_available = False
         self.detection_verified = mode in {"capture", "motion"}
+        self.detection_latency_available = False
+        self.frozen_feed = False
         self._last_seq = None
         self._last_fingerprint = ""
+        self._last_detection_seq = None
         self._measure_started = 0.0
+        self._measure_ended = 0.0
         self._prev_gray = None
 
     def start(self) -> None:
@@ -231,10 +243,18 @@ class CameraWorkload(Workload):
         self.process_latencies_ms = []
         self.detect_latencies_ms = []
         self.capture_fps = None
+        self.detection_latency_available = False
+        self.frozen_feed = False
         self._measure_started = self.clock()
+        self._measure_ended = 0.0
         self._last_seq = None
         self._last_fingerprint = ""
+        self._last_detection_seq = None
         self._prev_gray = None
+
+    def freeze_measurement(self) -> None:
+        super().freeze_measurement()
+        self._measure_ended = self.clock()
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -270,12 +290,17 @@ class CameraWorkload(Workload):
                 if not is_new:
                     time.sleep(0.005)
                     continue
+                if not self._measuring:
+                    time.sleep(0.005)
+                    continue
                 detect_started = self.clock()
                 if self.mode == "motion":
                     gray = frame.mean(axis=2) if getattr(frame, "ndim", 0) == 3 else frame
                     if self._prev_gray is not None:
                         _ = float(abs(gray.astype("float32") - self._prev_gray).mean())
                     self._prev_gray = gray.astype("float32")
+                    self.detection_latency_available = True
+                    self.detect_latencies_ms.append((self.clock() - detect_started) * 1000.0)
                 elif self.mode == "person":
                     objects = sample.get("objects")
                     params = sample.get("params") or {}
@@ -283,29 +308,53 @@ class CameraWorkload(Workload):
                         self.runtime_failures.append("person_detection_unverified")
                     else:
                         self.detection_verified = bool(self.backend.detection_active("person"))
+                    self._record_detection_latency(sample, detect_started)
                 elif self.mode == "face":
                     params = sample.get("params") or {}
                     if "human_n" not in params and "hdf_flag" not in params:
                         self.runtime_failures.append("face_detection_unverified")
                     else:
                         self.detection_verified = bool(self.backend.detection_active("face"))
-                detect_ms = (self.clock() - detect_started) * 1000.0
+                    self._record_detection_latency(sample, detect_started)
                 self.unique_frames += 1
                 self.success_count += 1
                 self.process_latencies_ms.append((self.clock() - started) * 1000.0)
-                if self.mode in {"person", "face", "motion"}:
-                    self.detect_latencies_ms.append(detect_ms)
             except Exception as exc:
                 self.runtime_failures.append(type(exc).__name__)
             time.sleep(0.005)
+
+    def _record_detection_latency(self, sample: dict[str, Any], detect_started: float) -> None:
+        detection_seq = sample.get("detection_seq")
+        detection_timestamp = sample.get("detection_timestamp")
+        if detection_seq is None and detection_timestamp is None:
+            self.detection_latency_available = False
+            return
+        if detection_seq is not None and detection_seq == self._last_detection_seq:
+            return
+        self._last_detection_seq = detection_seq
+        self.detection_latency_available = True
+        self.detect_latencies_ms.append((self.clock() - detect_started) * 1000.0)
 
     def stop(self) -> None:
         super().stop()
         self.backend.close()
 
+    def mark_finished_status(self) -> None:
+        if self.unique_frames <= 1 and self.duplicate_reads > 0:
+            self.frozen_feed = True
+            self.runtime_failures.append("frozen_camera_feed")
+            self.status = "failed"
+            return
+        if self._started and self.unique_frames == 0:
+            self.status = "failed"
+            self.runtime_failures.append("no_unique_camera_frames")
+            return
+        super().mark_finished_status()
+
     def snapshot(self) -> dict[str, Any]:
         data = super().snapshot()
-        elapsed = max(0.001, self.clock() - self._measure_started) if self._measure_started else None
+        ended = self._measure_ended or self._measure_started
+        elapsed = max(0.001, ended - self._measure_started) if self._measure_started else None
         unique_fps = None if not elapsed else self.unique_frames / elapsed
         if self.capture_fps_available and elapsed:
             self.capture_fps = self.capture_events / elapsed
@@ -324,9 +373,14 @@ class CameraWorkload(Workload):
                 "dropped_frames_available": self.dropped_available,
                 "process_latency_ms": summarize(self.process_latencies_ms),
                 "process_latency_samples_ms": list(self.process_latencies_ms),
-                "detection_latency_ms": summarize(self.detect_latencies_ms),
+                "detection_latency_ms": (
+                    summarize(self.detect_latencies_ms) if self.detection_latency_available else None
+                ),
+                "detection_latency_available": self.detection_latency_available,
                 "detection_latency_samples_ms": list(self.detect_latencies_ms),
                 "detection_verified": self.detection_verified,
+                "frozen_feed": self.frozen_feed,
+                "measurement_elapsed_s": elapsed,
                 "polling_frequency_is_not_capture_fps": True,
             }
         )
@@ -378,13 +432,14 @@ class SpeechWorkload(Workload):
             try:
                 result = self._recognizer.listen(stream=False)
                 listen_ms = (self.clock() - started) * 1000.0
-                self.listen_durations_ms.append(listen_ms)
-                processing = getattr(self._recognizer, "last_recognition_latency_s", None)
-                if processing is not None:
-                    self.recognition_latency_available = True
-                    self.recognition_latencies_ms.append(float(processing) * 1000.0)
                 del result
-                self.success_count += 1
+                if self._measuring:
+                    self.success_count += 1
+                    self.listen_durations_ms.append(listen_ms)
+                    processing = getattr(self._recognizer, "last_recognition_latency_s", None)
+                    if processing is not None:
+                        self.recognition_latency_available = True
+                        self.recognition_latencies_ms.append(float(processing) * 1000.0)
             except Exception as exc:
                 self.runtime_failures.append(type(exc).__name__)
                 time.sleep(0.2)
@@ -501,10 +556,10 @@ class PiperWorkload(Workload):
         while not self._stop.is_set():
             started = self.clock()
             try:
-                before = self.success_count
                 self._synthesize_once()
-                self.success_count = before + 1
-                self.latencies_ms.append((self.clock() - started) * 1000.0)
+                if self._measuring:
+                    self.success_count += 1
+                    self.latencies_ms.append((self.clock() - started) * 1000.0)
             except Exception as exc:
                 self.runtime_failures.append(type(exc).__name__)
             self._stop.wait(self.interval_s)
@@ -618,9 +673,10 @@ class DashboardWorkload(Workload):
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
-                    owner.request_count += 1
-                    owner.success_count += 1
-                    owner.request_latencies_ms.append((owner.clock() - started) * 1000.0)
+                    if owner._measuring:
+                        owner.request_count += 1
+                        owner.success_count += 1
+                        owner.request_latencies_ms.append((owner.clock() - started) * 1000.0)
                 except Exception as exc:
                     owner.failures += 1
                     owner.runtime_failures.append(type(exc).__name__)
@@ -734,8 +790,9 @@ class SqliteWorkload(Workload):
                 conn.execute("SELECT COUNT(*) FROM events").fetchone()
                 conn.commit()
                 conn.close()
-                self.success_count += 1
-                self.latencies_ms.append((self.clock() - started) * 1000.0)
+                if self._measuring:
+                    self.success_count += 1
+                    self.latencies_ms.append((self.clock() - started) * 1000.0)
             except Exception as exc:
                 self.runtime_failures.append(type(exc).__name__)
             self._stop.wait(0.25)

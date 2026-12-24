@@ -7,7 +7,7 @@
 | Date | 2026-12-23 |
 | Measurements collected on Pi 4 | **None** |
 | PC results substituted | **No** |
-| Tooling revision | CR-01 through CR-08 |
+| Tooling revision | CR-01 through CR-12 |
 | Task complete | **No** |
 
 The live robot computer was unreachable. See [P0-02-hardware-inventory.md](P0-02-hardware-inventory.md). This document records the corrected method, the scenarios that could not be run, and the unavailable measurements. It does not present Windows or other PC timings as Pi 4 capacity.
@@ -33,13 +33,15 @@ Planned procedure, once the Pi is reachable and the corrections are approved:
 9. Classify each scenario as `measured`, `partial`, `unavailable`, `failed`, or `aborted`. A scenario is fully measured only when every required workload operated successfully.
 10. Save each completed scenario immediately under a unique run directory. Do not overwrite earlier results.
 11. Discard recognized speech text and synthesized audio immediately. Do not write images or recordings.
-12. Release camera, microphone, dashboard, and scratch-database resources before the next scenario. Abort further testing if workers cannot be released.
+12. Freeze measurement counters at the end of the measurement window, before cleanup. Cleanup time is excluded from FPS and latency.
+13. Release camera, microphone, dashboard, and scratch-database resources before the next scenario. Abort further testing if workers cannot be released.
+14. If a run aborts or is interrupted, the run manifest stays `aborted` or `interrupted`. It is not rewritten as `completed`.
 
 If the Mind service already holds the camera or microphone, camera and speech scenarios must be marked unavailable or measured only if those devices can be opened without stopping the service. This task is not allowed to restart hardware services.
 
 ### Camera
 
-Stock Vilib exposes the latest frame but no public capture sequence, acquisition timestamp, or frame callback. Capture FPS is therefore **unavailable** unless a future library version provides a reliable new-frame signal. Unique processed FPS, duplicate reads, processing latency, and detection latency can still be recorded. Face and person modes must confirm that detection flags are actually enabled. Polling frequency is not reported as capture FPS.
+Stock Vilib exposes the latest frame but no public capture sequence, acquisition timestamp, or frame callback. Capture FPS is therefore **unavailable** unless a future library version provides a reliable new-frame signal. Unique processed FPS, duplicate reads, and processing latency can still be recorded. A frozen feed that stops producing new frames is a failed measurement, not a successful one. Face and person detection latency is reported only when a detection-completion sequence or timestamp exists; otherwise it is unavailable. Polling frequency is not reported as capture FPS. Reading detection flags is not treated as detection latency.
 
 ### Speech
 

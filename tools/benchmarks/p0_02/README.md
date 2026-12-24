@@ -2,7 +2,7 @@
 
 These scripts measure Pi 4 capacity for Nori. They are meant to run **on the robot computer**.
 
-Tool version: `0.2.0`
+Tool version: `0.2.1`
 
 ## Safety
 
@@ -41,6 +41,10 @@ Default output is `results/<run-id>/` beside these scripts. Each run gets a uniq
 - Speech listen duration is recorded separately from recognition processing latency. If the recognizer does not expose processing time, that latency is marked unavailable.
 - Dashboard numbers come from a synthetic localhost simulation, not the production debug page.
 - Combined scenarios keep per-workload status: `measured`, `partial`, `unavailable`, `failed`, or `aborted`.
+- A frozen camera feed is a failed measurement.
+- Face and person detection latency is unavailable unless a detection-completion signal exists.
+- Measurement counters freeze before cleanup, so cleanup time is excluded from FPS and latency.
+- An aborted or interrupted run keeps that manifest status and is not rewritten as completed.
 
 ## Tests
 
