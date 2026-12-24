@@ -70,6 +70,75 @@ class DuplicateCamera(SeqCamera):
         super().__init__(unique=False)
 
 
+class FreezeAfterCamera(SeqCamera):
+    def __init__(self, freeze_after: int) -> None:
+        super().__init__(unique=True)
+        self.freeze_after = freeze_after
+
+    def read(self) -> dict[str, Any]:
+        if self.seq < self.freeze_after:
+            self.seq += 1
+        frame = f"frame-{self.seq}"
+        params = {"hdf_flag": False, "odf_flag": False, "human_n": 0, "object_n": 0}
+        return {"frame": frame, "seq": self.seq, "timestamp": float(self.seq), "params": params, "objects": []}
+
+
+class RecoveringCamera(SeqCamera):
+    def __init__(self, stall_reads: int = 8) -> None:
+        super().__init__(unique=True)
+        self.stall_reads = stall_reads
+        self.reads = 0
+        self.frozen_seq = None
+
+    def read(self) -> dict[str, Any]:
+        self.reads += 1
+        if self.reads == 4:
+            self.frozen_seq = self.seq
+        if self.frozen_seq is not None and self.reads < 4 + self.stall_reads:
+            seq = self.frozen_seq
+        else:
+            self.seq += 1
+            seq = self.seq
+            self.frozen_seq = None
+        return {
+            "frame": f"frame-{seq}",
+            "seq": seq,
+            "timestamp": float(seq),
+            "params": {},
+            "objects": [],
+        }
+
+
+class StaticNoSeqCamera(CameraBackend):
+    def start(self, mode: str) -> None:
+        return None
+
+    def read(self) -> dict[str, Any]:
+        return {"frame": "same-scene", "seq": None, "timestamp": None, "params": {}, "objects": []}
+
+    def close(self) -> None:
+        return None
+
+
+class TimedDetectionCamera(SeqCamera):
+    def __init__(self, paired: bool = False, duration: bool = False) -> None:
+        super().__init__(unique=True)
+        self.paired = paired
+        self.duration = duration
+
+    def read(self) -> dict[str, Any]:
+        data = super().read()
+        data["detection_seq"] = self.seq
+        data["detection_timestamp"] = time.monotonic()
+        if self.duration:
+            data["inference_duration_s"] = 0.012
+        if self.paired:
+            now = time.monotonic()
+            data["inference_started"] = now - 0.01
+            data["inference_completed"] = now
+        return data
+
+
 class FakeRecognizer:
     def __init__(self, fail: bool = False) -> None:
         self.fail = fail

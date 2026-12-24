@@ -2,7 +2,7 @@
 
 These scripts measure Pi 4 capacity for Nori. They are meant to run **on the robot computer**.
 
-Tool version: `0.2.1`
+Tool version: `0.2.2`
 
 ## Safety
 
@@ -45,6 +45,9 @@ Default output is `results/<run-id>/` beside these scripts. Each run gets a uniq
 - Face and person detection latency is unavailable unless a detection-completion signal exists.
 - Measurement counters freeze before cleanup, so cleanup time is excluded from FPS and latency.
 - An aborted or interrupted run keeps that manifest status and is not rewritten as completed.
+- Run manifests use `completed`, `partial`, `failed`, `aborted`, or `interrupted`, and keep the failure or abort reason.
+- A camera stall is confirmed only from a reliable sequence or timestamp that stops advancing past the stall timeout.
+- Inference latency is reported only from paired start/completion times or a directly reported duration.
 
 ## Tests
 

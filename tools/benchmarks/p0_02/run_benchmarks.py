@@ -31,6 +31,7 @@ from workloads import (
     SchedulerProbe,
     SpeechWorkload,
     SqliteWorkload,
+    aggregate_run_status,
     classify_scenario,
 )
 
@@ -257,6 +258,8 @@ def main() -> int:
     store = ResultStore(args.out, run_id=args.run_id, config=config)
     final_status = "completed"
     exit_code = 0
+    reason = None
+    scenario_statuses: list[str] = []
     try:
         for scenario in scenarios:
             repeats = args.repeats if scenario in {"J", "K", "L"} else 1
@@ -264,26 +267,45 @@ def main() -> int:
                 result = run_one(scenario, args.duration, args.stabilize, args.workdir)
                 result["repeat"] = repeat
                 store.save_scenario(result)
+                scenario_statuses.append(str(result["status"]))
                 print(f"{scenario} repeat {repeat}: {result['status']}")
                 if not result.get("workers_released", True):
                     final_status = "aborted"
+                    reason = result.get("abort_reason") or "workers not released"
                     exit_code = 3
-                    store.write_manifest(status="aborted", extra={"reason": result.get("abort_reason")})
+                    store.write_manifest(status="aborted", extra={"reason": reason})
                     print("Aborting remaining scenarios because workers were not released", file=sys.stderr)
                     return exit_code
                 if result["status"] == "aborted":
                     final_status = "aborted"
+                    reason = result.get("abort_reason")
                     exit_code = 4
-                    store.write_manifest(status="aborted", extra={"reason": result.get("abort_reason")})
+                    store.write_manifest(status="aborted", extra={"reason": reason})
                     return exit_code
+        final_status = aggregate_run_status(scenario_statuses)
+        if final_status == "failed":
+            reason = "one or more scenarios failed"
+            exit_code = 5
+        elif final_status == "partial":
+            reason = "mixed successful and incomplete scenarios"
+            exit_code = 6
     except KeyboardInterrupt:
         final_status = "interrupted"
+        reason = "keyboard interrupt"
         exit_code = 130
-        store.write_manifest(status="interrupted")
+        store.write_manifest(status="interrupted", extra={"reason": reason})
         print("Interrupted; partial results preserved in", store.run_dir, file=sys.stderr)
         return exit_code
+    except Exception as exc:
+        final_status = "failed"
+        reason = f"unexpected exception: {type(exc).__name__}: {exc}"
+        exit_code = 1
+        store.write_manifest(status="failed", extra={"reason": reason})
+        print(reason, file=sys.stderr)
+        return exit_code
     finally:
-        store.write_manifest(status=final_status)
+        extra = {"reason": reason} if reason else None
+        store.write_manifest(status=final_status, extra=extra)
     print(f"wrote {store.run_dir}")
     return exit_code
 

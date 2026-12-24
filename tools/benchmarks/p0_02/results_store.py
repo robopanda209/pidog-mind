@@ -55,6 +55,8 @@ class ResultStore:
         self.config = config or {}
         self.commit = commit if commit is not None else git_commit()
         self.completed: list[str] = []
+        self._terminal_status: str | None = None
+        self._reason: str | None = None
         self.write_manifest(status="running")
 
     def scenario_path(self, scenario: str, repeat: int) -> Path:
@@ -84,6 +86,13 @@ class ResultStore:
         return path
 
     def write_manifest(self, status: str, extra: dict[str, Any] | None = None) -> Path:
+        terminal = {"completed", "partial", "failed", "aborted", "interrupted"}
+        if extra and extra.get("reason"):
+            self._reason = str(extra["reason"])
+        if self._terminal_status is not None and status != self._terminal_status:
+            status = self._terminal_status
+        elif status in terminal:
+            self._terminal_status = status
         path = self.run_dir / "manifest.json"
         payload = {
             "run_id": self.run_id,
@@ -97,6 +106,9 @@ class ResultStore:
         }
         if extra:
             payload.update(extra)
+        if self._reason:
+            payload["reason"] = self._reason
+        payload["status"] = status
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(tmp, path)

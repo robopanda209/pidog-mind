@@ -18,7 +18,17 @@ from workloads import (
     classify_scenario,
 )
 
-from fakes import DuplicateCamera, FakeRecognizer, FakeSampler, SeqCamera, StuckWorkload
+from fakes import (
+    DuplicateCamera,
+    FakeRecognizer,
+    FakeSampler,
+    FreezeAfterCamera,
+    RecoveringCamera,
+    SeqCamera,
+    StaticNoSeqCamera,
+    StuckWorkload,
+    TimedDetectionCamera,
+)
 
 
 def test_identity_accepts_pi4_model_b():
@@ -275,11 +285,22 @@ def test_aborted_manifest_is_not_rewritten_completed(tmp_path: Path, monkeypatch
     monkeypatch.setattr(
         sys,
         "argv",
-        ["run_benchmarks.py", "--scenario", "A", "--out", str(tmp_path), "--run-id", "abort-run"],
+        [
+            "run_benchmarks.py",
+            "--scenario",
+            "A",
+            "--out",
+            str(tmp_path),
+            "--workdir",
+            str(tmp_path / "work"),
+            "--run-id",
+            "abort-run",
+        ],
     )
     assert rb.main() == 4
     manifest = json.loads((tmp_path / "abort-run" / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["status"] == "aborted"
+    assert manifest["reason"] == "telemetry unavailable"
 
 
 def test_frozen_camera_feed_is_not_measured(tmp_path: Path):
@@ -288,7 +309,7 @@ def test_frozen_camera_feed_is_not_measured(tmp_path: Path):
         duration_s=0.25,
         stabilize_s=0.05,
         workdir=tmp_path,
-        factories={"camera": lambda mode: CameraWorkload(mode, backend=DuplicateCamera())},
+        factories={"camera": lambda mode: CameraWorkload(mode, backend=DuplicateCamera(), stall_timeout_s=0.08)},
         sampler_factory=FakeSampler,
         sleeper=lambda _s: None,
     )
@@ -335,6 +356,234 @@ def test_cleanup_time_is_excluded_from_camera_fps(tmp_path: Path):
     assert elapsed is not None and elapsed < 0.45
     assert camera_elapsed is not None and camera_elapsed < 0.45
     assert result["workloads"][0]["unique_processed_fps"] is not None
+
+
+def _cli_main(monkeypatch, tmp_path: Path, run_id: str, run_one_impl):
+    import sys
+
+    import run_benchmarks as rb
+
+    monkeypatch.setattr(rb, "assert_raspberry_pi_4", lambda: "Raspberry Pi 4 Model B Rev 1.4")
+    monkeypatch.setattr(rb, "assert_no_forbidden_modules_loaded", lambda: None)
+    monkeypatch.setattr(rb, "run_one", run_one_impl)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_benchmarks.py",
+            "--scenario",
+            "A",
+            "--out",
+            str(tmp_path),
+            "--workdir",
+            str(tmp_path / "work"),
+            "--run-id",
+            run_id,
+        ],
+    )
+    return rb.main()
+
+
+def test_cli_partial_scenario_marks_run_partial(tmp_path: Path, monkeypatch):
+    rc = _cli_main(
+        monkeypatch,
+        tmp_path,
+        "partial-run",
+        lambda *args, **kwargs: {
+            "scenario": "A",
+            "status": "partial",
+            "abort_reason": None,
+            "workers_released": True,
+        },
+    )
+    manifest = json.loads((tmp_path / "partial-run" / "manifest.json").read_text(encoding="utf-8"))
+    assert rc == 6
+    assert manifest["status"] == "partial"
+    assert "incomplete" in manifest["reason"]
+
+
+def test_cli_failed_scenario_marks_run_failed(tmp_path: Path, monkeypatch):
+    rc = _cli_main(
+        monkeypatch,
+        tmp_path,
+        "failed-run",
+        lambda *args, **kwargs: {
+            "scenario": "A",
+            "status": "failed",
+            "abort_reason": None,
+            "workers_released": True,
+        },
+    )
+    manifest = json.loads((tmp_path / "failed-run" / "manifest.json").read_text(encoding="utf-8"))
+    assert rc == 5
+    assert manifest["status"] == "failed"
+    assert manifest["reason"]
+
+
+def test_cli_unexpected_exception_marks_run_failed(tmp_path: Path, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    rc = _cli_main(monkeypatch, tmp_path, "exc-run", boom)
+    manifest = json.loads((tmp_path / "exc-run" / "manifest.json").read_text(encoding="utf-8"))
+    assert rc == 1
+    assert manifest["status"] == "failed"
+    assert "unexpected exception" in manifest["reason"]
+
+
+def test_cli_success_marks_run_completed(tmp_path: Path, monkeypatch):
+    rc = _cli_main(
+        monkeypatch,
+        tmp_path,
+        "ok-run",
+        lambda *args, **kwargs: {
+            "scenario": "A",
+            "status": "measured",
+            "abort_reason": None,
+            "workers_released": True,
+        },
+    )
+    manifest = json.loads((tmp_path / "ok-run" / "manifest.json").read_text(encoding="utf-8"))
+    assert rc == 0
+    assert manifest["status"] == "completed"
+
+
+def test_cli_keyboard_interrupt_marks_run_interrupted(tmp_path: Path, monkeypatch):
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    rc = _cli_main(monkeypatch, tmp_path, "int-run", interrupt)
+    manifest = json.loads((tmp_path / "int-run" / "manifest.json").read_text(encoding="utf-8"))
+    assert rc == 130
+    assert manifest["status"] == "interrupted"
+    assert manifest["reason"] == "keyboard interrupt"
+
+
+def test_finalizer_cannot_overwrite_aborted_status(tmp_path: Path):
+    store = ResultStore(tmp_path, run_id="lock-run", config={}, commit="abc")
+    store.write_manifest(status="aborted", extra={"reason": "thermal abort"})
+    store.write_manifest(status="completed")
+    manifest = json.loads((store.run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "aborted"
+    assert manifest["reason"] == "thermal abort"
+
+
+def _run_camera(backend, duration=0.28, stall=0.08):
+    camera = CameraWorkload("capture", backend=backend, stall_timeout_s=stall)
+    camera.start()
+    camera.reset_measurement()
+    import time
+
+    time.sleep(duration)
+    camera.freeze_measurement()
+    camera.stop()
+    return camera.snapshot()
+
+
+def test_camera_frozen_from_startup():
+    snap = _run_camera(DuplicateCamera())
+    assert snap["frozen_feed"] is True
+    assert snap["status"] == "failed"
+
+
+def test_camera_frozen_after_three_frames():
+    snap = _run_camera(FreezeAfterCamera(3))
+    assert snap["unique_frames"] >= 1
+    assert snap["frozen_feed"] is True
+    assert snap["status"] == "failed"
+
+
+def test_camera_frozen_after_many_frames():
+    snap = _run_camera(FreezeAfterCamera(12), duration=0.35)
+    assert snap["unique_frames"] >= 8
+    assert snap["frozen_feed"] is True
+    assert snap["status"] == "failed"
+
+
+def test_camera_temporary_stall_then_recovery():
+    snap = _run_camera(RecoveringCamera(stall_reads=6), duration=0.35, stall=0.2)
+    assert snap["frozen_feed"] is False
+    assert snap["status"] == "measured"
+    assert snap["unique_frames"] > 3
+
+
+def test_camera_normally_advancing():
+    snap = _run_camera(SeqCamera())
+    assert snap["frozen_feed"] is False
+    assert snap["status"] == "measured"
+    assert snap["unique_frames"] > 3
+
+
+def test_static_scene_without_reliable_frame_id_is_not_called_frozen():
+    snap = _run_camera(StaticNoSeqCamera())
+    assert snap["reliable_frame_id"] is False
+    assert snap["frozen_feed"] is False
+
+
+def test_completion_only_detection_metadata_leaves_latency_unavailable():
+    camera = CameraWorkload("person", backend=TimedDetectionCamera(), stall_timeout_s=1.0)
+    camera.start()
+    camera.reset_measurement()
+    import time
+
+    time.sleep(0.12)
+    camera.freeze_measurement()
+    camera.stop()
+    snap = camera.snapshot()
+    assert snap["detection_latency_available"] is False
+    assert snap["detection_latency_ms"] is None
+
+
+def test_paired_inference_timing_records_latency():
+    camera = CameraWorkload("person", backend=TimedDetectionCamera(paired=True), stall_timeout_s=1.0)
+    camera.start()
+    camera.reset_measurement()
+    import time
+
+    time.sleep(0.12)
+    camera.freeze_measurement()
+    camera.stop()
+    snap = camera.snapshot()
+    assert snap["detection_latency_available"] is True
+    assert snap["detection_latency_ms"]["n"] >= 1
+
+
+def test_reported_inference_duration_records_latency():
+    camera = CameraWorkload("person", backend=TimedDetectionCamera(duration=True), stall_timeout_s=1.0)
+    camera.start()
+    camera.reset_measurement()
+    import time
+
+    time.sleep(0.12)
+    camera.freeze_measurement()
+    camera.stop()
+    snap = camera.snapshot()
+    assert snap["detection_latency_available"] is True
+    assert snap["detection_latency_ms"]["avg"] == pytest.approx(12.0)
+
+
+def test_freeze_stops_all_camera_measurement_counters():
+    camera = CameraWorkload("capture", backend=SeqCamera(), stall_timeout_s=1.0)
+    camera.start()
+    camera.reset_measurement()
+    import time
+
+    time.sleep(0.12)
+    camera.freeze_measurement()
+    before = camera.snapshot()
+    time.sleep(0.12)
+    after = camera.snapshot()
+    camera.stop()
+    for key in (
+        "unique_frames",
+        "duplicate_frame_reads",
+        "dropped_frames",
+        "capture_events",
+        "success_count",
+    ):
+        assert after[key] == before[key]
+    assert after["process_latency_samples_ms"] == before["process_latency_samples_ms"]
+    assert after["detection_latency_samples_ms"] == before["detection_latency_samples_ms"]
 
 
 def test_dashboard_uses_synthetic_payloads():

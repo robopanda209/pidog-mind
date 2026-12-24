@@ -40,6 +40,22 @@ def classify_scenario(workload_statuses: list[str], aborted: bool = False) -> st
     return "unavailable"
 
 
+def aggregate_run_status(scenario_statuses: list[str], abort_reason: str | None = None) -> str:
+    if not scenario_statuses:
+        return "failed"
+    if any(status == "interrupted" for status in scenario_statuses):
+        return "interrupted"
+    if any(status == "aborted" for status in scenario_statuses):
+        return "aborted"
+    if all(status == "measured" for status in scenario_statuses):
+        return "completed"
+    if any(status == "measured" for status in scenario_statuses):
+        return "partial"
+    if any(status in {"failed", "unavailable", "partial"} for status in scenario_statuses):
+        return "failed" if all(status == "failed" for status in scenario_statuses) else "partial"
+    return "failed"
+
+
 class Workload:
     kind = "generic"
 
@@ -56,6 +72,7 @@ class Workload:
         self._started = False
         self._measuring = False
         self._frozen = False
+        self._lock = threading.Lock()
 
     def start(self) -> None:
         self._started = True
@@ -199,11 +216,13 @@ class CameraWorkload(Workload):
         mode: str = "capture",
         backend: CameraBackend | None = None,
         clock: Callable[[], float] | None = None,
+        stall_timeout_s: float = 1.0,
     ) -> None:
         super().__init__(f"camera:{mode}")
         self.mode = mode
         self.backend = backend or VilibCameraBackend()
         self.clock = clock or time.monotonic
+        self.stall_timeout_s = stall_timeout_s
         self.unique_frames = 0
         self.duplicate_reads = 0
         self.dropped_frames = 0
@@ -221,6 +240,9 @@ class CameraWorkload(Workload):
         self._last_detection_seq = None
         self._measure_started = 0.0
         self._measure_ended = 0.0
+        self._last_new_frame_mono: float | None = None
+        self._reliable_frame_id = False
+        self._final_snapshot: dict[str, Any] | None = None
         self._prev_gray = None
 
     def start(self) -> None:
@@ -250,11 +272,16 @@ class CameraWorkload(Workload):
         self._last_seq = None
         self._last_fingerprint = ""
         self._last_detection_seq = None
+        self._last_new_frame_mono = None
+        self._reliable_frame_id = False
+        self._final_snapshot = None
         self._prev_gray = None
 
     def freeze_measurement(self) -> None:
-        super().freeze_measurement()
-        self._measure_ended = self.clock()
+        with self._lock:
+            super().freeze_measurement()
+            self._measure_ended = self.clock()
+            self._final_snapshot = None
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -266,83 +293,110 @@ class CameraWorkload(Workload):
                     time.sleep(0.01)
                     continue
                 seq = sample.get("seq")
+                timestamp = sample.get("timestamp")
                 fingerprint = _fingerprint(frame)
+                reliable = seq is not None or timestamp is not None
                 is_new = False
-                if seq is not None:
-                    self.capture_fps_available = True
-                    self.dropped_available = True
-                    if self._last_seq is None or seq != self._last_seq:
-                        if self._last_seq is not None and isinstance(seq, int) and isinstance(self._last_seq, int):
-                            gap = seq - self._last_seq - 1
-                            if gap > 0:
-                                self.dropped_frames += gap
-                        is_new = True
-                        self.capture_events += 1
-                        self._last_seq = seq
+                with self._lock:
+                    if not self._measuring:
+                        time.sleep(0.005)
+                        continue
+                    if reliable:
+                        self._reliable_frame_id = True
+                        self.capture_fps_available = seq is not None
+                        self.dropped_available = seq is not None
+                        marker = seq if seq is not None else timestamp
+                        if self._last_seq is None or marker != self._last_seq:
+                            if (
+                                seq is not None
+                                and self._last_seq is not None
+                                and isinstance(seq, int)
+                                and isinstance(self._last_seq, int)
+                            ):
+                                gap = seq - self._last_seq - 1
+                                if gap > 0:
+                                    self.dropped_frames += gap
+                            is_new = True
+                            self.capture_events += 1
+                            self._last_seq = marker
+                            self._last_new_frame_mono = self.clock()
+                        else:
+                            self.duplicate_reads += 1
                     else:
-                        self.duplicate_reads += 1
-                else:
-                    if fingerprint and fingerprint != self._last_fingerprint:
-                        is_new = True
-                        self._last_fingerprint = fingerprint
-                    else:
-                        self.duplicate_reads += 1
+                        if fingerprint and fingerprint != self._last_fingerprint:
+                            is_new = True
+                            self._last_fingerprint = fingerprint
+                        else:
+                            self.duplicate_reads += 1
                 if not is_new:
                     time.sleep(0.005)
                     continue
-                if not self._measuring:
-                    time.sleep(0.005)
-                    continue
                 detect_started = self.clock()
+                process_ms = None
                 if self.mode == "motion":
                     gray = frame.mean(axis=2) if getattr(frame, "ndim", 0) == 3 else frame
                     if self._prev_gray is not None:
                         _ = float(abs(gray.astype("float32") - self._prev_gray).mean())
                     self._prev_gray = gray.astype("float32")
-                    self.detection_latency_available = True
-                    self.detect_latencies_ms.append((self.clock() - detect_started) * 1000.0)
+                    process_ms = (self.clock() - detect_started) * 1000.0
                 elif self.mode == "person":
                     objects = sample.get("objects")
                     params = sample.get("params") or {}
                     if objects is None and "object_n" not in params and "odf_flag" not in params:
-                        self.runtime_failures.append("person_detection_unverified")
+                        with self._lock:
+                            if self._measuring:
+                                self.runtime_failures.append("person_detection_unverified")
                     else:
                         self.detection_verified = bool(self.backend.detection_active("person"))
-                    self._record_detection_latency(sample, detect_started)
                 elif self.mode == "face":
                     params = sample.get("params") or {}
                     if "human_n" not in params and "hdf_flag" not in params:
-                        self.runtime_failures.append("face_detection_unverified")
+                        with self._lock:
+                            if self._measuring:
+                                self.runtime_failures.append("face_detection_unverified")
                     else:
                         self.detection_verified = bool(self.backend.detection_active("face"))
-                    self._record_detection_latency(sample, detect_started)
-                self.unique_frames += 1
-                self.success_count += 1
-                self.process_latencies_ms.append((self.clock() - started) * 1000.0)
+                infer_ms = self._inference_latency_ms(sample)
+                with self._lock:
+                    if not self._measuring:
+                        continue
+                    if process_ms is not None:
+                        self.detect_latencies_ms.append(process_ms)
+                    if infer_ms is not None:
+                        self.detection_latency_available = True
+                        self.detect_latencies_ms.append(infer_ms)
+                    self.unique_frames += 1
+                    self.success_count += 1
+                    self.process_latencies_ms.append((self.clock() - started) * 1000.0)
             except Exception as exc:
-                self.runtime_failures.append(type(exc).__name__)
+                with self._lock:
+                    if self._measuring:
+                        self.runtime_failures.append(type(exc).__name__)
             time.sleep(0.005)
 
-    def _record_detection_latency(self, sample: dict[str, Any], detect_started: float) -> None:
-        detection_seq = sample.get("detection_seq")
-        detection_timestamp = sample.get("detection_timestamp")
-        if detection_seq is None and detection_timestamp is None:
-            self.detection_latency_available = False
-            return
-        if detection_seq is not None and detection_seq == self._last_detection_seq:
-            return
-        self._last_detection_seq = detection_seq
-        self.detection_latency_available = True
-        self.detect_latencies_ms.append((self.clock() - detect_started) * 1000.0)
+    def _inference_latency_ms(self, sample: dict[str, Any]) -> float | None:
+        duration = sample.get("inference_duration_s")
+        if duration is not None:
+            return float(duration) * 1000.0
+        started = sample.get("inference_started")
+        completed = sample.get("inference_completed")
+        if started is None or completed is None:
+            return None
+        return max(0.0, (float(completed) - float(started)) * 1000.0)
 
     def stop(self) -> None:
         super().stop()
         self.backend.close()
 
     def mark_finished_status(self) -> None:
-        if self.unique_frames <= 1 and self.duplicate_reads > 0:
+        ended = self._measure_ended or self.clock()
+        if (
+            self._reliable_frame_id
+            and self._last_new_frame_mono is not None
+            and (ended - self._last_new_frame_mono) >= self.stall_timeout_s
+        ):
             self.frozen_feed = True
-            self.runtime_failures.append("frozen_camera_feed")
+            self.runtime_failures.append("camera_stall")
             self.status = "failed"
             return
         if self._started and self.unique_frames == 0:
@@ -352,39 +406,49 @@ class CameraWorkload(Workload):
         super().mark_finished_status()
 
     def snapshot(self) -> dict[str, Any]:
-        data = super().snapshot()
-        ended = self._measure_ended or self._measure_started
-        elapsed = max(0.001, ended - self._measure_started) if self._measure_started else None
-        unique_fps = None if not elapsed else self.unique_frames / elapsed
-        if self.capture_fps_available and elapsed:
-            self.capture_fps = self.capture_events / elapsed
-        if self.mode in {"person", "face"} and not self.detection_verified:
-            if self.status == "measured":
-                self.status = "partial"
-                data["status"] = "partial"
-        data.update(
-            {
-                "capture_fps": self.capture_fps if self.capture_fps_available else None,
-                "capture_fps_available": self.capture_fps_available,
-                "unique_processed_fps": unique_fps,
-                "unique_frames": self.unique_frames,
-                "duplicate_frame_reads": self.duplicate_reads,
-                "dropped_frames": self.dropped_frames if self.dropped_available else None,
-                "dropped_frames_available": self.dropped_available,
-                "process_latency_ms": summarize(self.process_latencies_ms),
-                "process_latency_samples_ms": list(self.process_latencies_ms),
-                "detection_latency_ms": (
-                    summarize(self.detect_latencies_ms) if self.detection_latency_available else None
-                ),
-                "detection_latency_available": self.detection_latency_available,
-                "detection_latency_samples_ms": list(self.detect_latencies_ms),
-                "detection_verified": self.detection_verified,
-                "frozen_feed": self.frozen_feed,
-                "measurement_elapsed_s": elapsed,
-                "polling_frequency_is_not_capture_fps": True,
-            }
-        )
-        return data
+        with self._lock:
+            if self._final_snapshot is not None:
+                return dict(self._final_snapshot)
+            data = super().snapshot()
+            ended = self._measure_ended or self._measure_started
+            elapsed = max(0.001, ended - self._measure_started) if self._measure_started else None
+            unique_fps = None if not elapsed else self.unique_frames / elapsed
+            if self.capture_fps_available and elapsed:
+                self.capture_fps = self.capture_events / elapsed
+            if self.mode in {"person", "face"} and not self.detection_verified:
+                if self.status == "measured":
+                    self.status = "partial"
+                    data["status"] = "partial"
+            data.update(
+                {
+                    "capture_fps": self.capture_fps if self.capture_fps_available else None,
+                    "capture_fps_available": self.capture_fps_available,
+                    "unique_processed_fps": unique_fps,
+                    "unique_frames": self.unique_frames,
+                    "duplicate_frame_reads": self.duplicate_reads,
+                    "dropped_frames": self.dropped_frames if self.dropped_available else None,
+                    "dropped_frames_available": self.dropped_available,
+                    "capture_events": self.capture_events,
+                    "process_latency_ms": summarize(list(self.process_latencies_ms)),
+                    "process_latency_samples_ms": list(self.process_latencies_ms),
+                    "detection_latency_ms": (
+                        summarize(list(self.detect_latencies_ms))
+                        if self.detection_latency_available
+                        else None
+                    ),
+                    "detection_latency_available": self.detection_latency_available,
+                    "detection_latency_samples_ms": list(self.detect_latencies_ms),
+                    "detection_verified": self.detection_verified,
+                    "frozen_feed": self.frozen_feed,
+                    "reliable_frame_id": self._reliable_frame_id,
+                    "stall_timeout_s": self.stall_timeout_s,
+                    "measurement_elapsed_s": elapsed,
+                    "polling_frequency_is_not_capture_fps": True,
+                }
+            )
+            if self._frozen:
+                self._final_snapshot = dict(data)
+            return data
 
 
 class SpeechWorkload(Workload):
