@@ -8,6 +8,7 @@
 | Implementation changes | None |
 | Hardware operated | No |
 | Application source imported | No |
+| Revision | Independent review corrections CR-01 through CR-06 |
 
 This document is the baseline for Version 1. It records what exists, where it lives, and how far it is from the approved design. Companion documents:
 
@@ -20,14 +21,21 @@ This document is the baseline for Version 1. It records what exists, where it li
 | Source | Identity | Reviewed how | Status |
 | --- | --- | --- | --- |
 | Approved Version 1 design | `What we're building for Nori.pdf`, 14 pages, dated Dec 23, 2026. SHA-256 `d752e66e55539321d1e54e679e2a60cd95d02189c2e1bf64eb0555b264aa3261` | Text extracted from the local PDF | Available |
-| Current GitHub repository | `https://github.com/robopanda209/pidog-mind`, branch `main`, commit `cee4bff0874641143c1dad101a40ba88897a4c20` (2026-09-11). Public API reports the repo was created 2026-12-23 | Local clone at `i:\AI\pidog-mind` plus GitHub API | Available |
-| Existing Part 1 implementation | `C:\Users\Steve.MAIN\Downloads\pidog-mind-part1.zip`, 62,524 bytes, 2026-12-23 00:45. SHA-256 `1673dc355797fdcc68e3f2d4ddd3cf4b81e8ae078326c729f0e1203e1335337e`. Package version `pidog_mind` `0.1.0` | Inspected the zip and a byte-identical extract. Not copied into Git | Available |
-| Earlier PiDog Mind snapshot | `C:\Users\Steve.MAIN\Desktop\pidog-mind.zip`, 52,422 bytes, 2026-12-22 15:16. SHA-256 `ce94cdeb34b782986a7a9af1c561d82b1f649d1c7abf084940ab944ee1347582` | Compared with Part 1 | Available |
-| Live Raspberry Pi | Hostname `pidog` / `192.168.0.143`, expected tree `~/pidog-mind` | SSH, ping, and Samba from this PC on 2026-12-23 | **Unavailable.** Connection timed out. Live files, service state, installed package versions, and `data/mind.db` were not inspected |
-| Outline wiki | [PiDog robot](http://bench:3000/doc/pidog-robot-ILtIDOPS1f), last updated 2026-12-22 | Read for operational context only | Available. Wiki claims are not treated as code evidence |
-| Older redesign plan | Cursor plan `pidog_mind_redesign_9f7c0523.plan.md` | Read as historical context | Superseded by the Dec 23 design PDF |
+| Current GitHub repository | `https://github.com/robopanda209/pidog-mind`, branch `main`, commit `cee4bff0874641143c1dad101a40ba88897a4c20` (2026-09-11). Public API reports the repo was created 2026-12-23 | Local clone of the public repository plus GitHub API | Available |
+| Existing Part 1 implementation | Archive `pidog-mind-part1.zip`, 62,524 bytes, 2026-12-23 00:45. SHA-256 `1673dc355797fdcc68e3f2d4ddd3cf4b81e8ae078326c729f0e1203e1335337e`. Package version `pidog_mind` `0.1.0` | Inspected the zip and a byte-identical extract. Not copied into Git | Available |
+| Earlier PiDog Mind snapshot | Archive `pidog-mind.zip`, 52,422 bytes, 2026-12-22 15:16. SHA-256 `ce94cdeb34b782986a7a9af1c561d82b1f649d1c7abf084940ab944ee1347582` | Compared with Part 1 | Available |
+| Live Raspberry Pi | Live robot host on the local LAN, expected tree `~/pidog-mind` | SSH, ping, and file share from the audit PC on 2026-12-23 | **Unavailable.** Connection timed out. Live files, service state, installed package versions, and `data/mind.db` were not inspected |
+| Operational notes | Private project notes last updated 2026-12-22 | Read for operational context only | Available. Those claims are not treated as code evidence |
+| Older redesign plan | Editor plan `pidog_mind_redesign_9f7c0523.plan.md` | Read as historical context | Superseded by the Dec 23 design PDF |
 
 If a required source is unavailable, the missing evidence is named in place. Live-dog behavior, installed library versions on the Pi, and the current contents of persistent memory remain unverified.
+
+Evidence classes used in this revision:
+
+- **Verified from source code** — Part 1 archive or GitHub tree
+- **Verified through automated tests** — Part 1 pytest, or a fake-body path trace on the audit PC
+- **Reported through historical documentation** — earlier notes, not re-measured
+- **Unverified on physical hardware** — no servo, sensor, or live-Pi observation in this task
 
 ## 2. Inventory of existing software
 
@@ -96,7 +104,7 @@ The desktop zip and Part 1 share the same package version `0.1.0`. SHA-256 compa
 
 Part 1 adds named-command parsing, stop generation counting, blocked-move handling while held/tipped/critical, dropping of stale mind replies after stop, and a hardware pose retry after an interrupted action. Those changes are the Part 1 safety work. They do not create the three-service architecture.
 
-A separate temporary extract on this PC (`...\Temp\pidog-mind`) contains extra diagnostic scripts that are not in the Part 1 zip. That extract is not treated as the live Pi, because the Pi could not be read.
+A separate temporary extract on the audit PC contains extra diagnostic scripts that are not in the Part 1 zip. That extract is not treated as the live Pi, because the Pi could not be read.
 
 ### 2.4 Hardware integration
 
@@ -113,13 +121,13 @@ The SunFounder constructor `Pidog.__init__` calls `utils.reset_mcu()` and starts
 
 Camera: `vision/detect.py` starts Vilib. Face identity: OpenCV YuNet/SFace in `vision/identity.py`, models expected under `data/models`. Microphone: USB device preferred in `voice/engine.py`. Speaker path: Robot HAT, enabled in `start_mind.sh`.
 
-Hardcoded environment assumptions in Part 1 scripts include `/home/steve/pidog-mind`, `/dev/i2c-1`, `/dev/snd/pcmC4D0c`, PulseAudio paths, and a specific USB microphone source name.
+Hardcoded environment assumptions in Part 1 scripts include a local service-account home path for the application, `/dev/i2c-1`, `/dev/snd/pcmC4D0c`, PulseAudio paths, and a specific USB microphone source name.
 
 ### 2.5 Startup scripts and services
 
 Part 1 includes:
 
-- `scripts/pidog-mind.service` — systemd unit, `User=steve`, `Restart=on-failure`, `ExecStart=.../start_mind.sh`
+- `scripts/pidog-mind.service` — systemd unit, hardcoded local service account, `Restart=on-failure`, `ExecStart=.../start_mind.sh`
 - `scripts/start_mind.sh` — wait for I2C and USB mic, wait for PulseAudio, kill leftover `stt_vosk_stream.py`, enable speaker, start hardware mode
 - `scripts/free_mic.sh` — `sudo pkill` of the leftover Vosk stream
 
@@ -136,7 +144,7 @@ GitHub `bin/pidog_app` and `bin/pidog_app_install.sh` belong to the SunFounder a
 | SunFounder examples | `examples/20_voice_active_dog_gpt.py`, `19_voice_active_dog_ollama.py`, `18.online_llm_test.py`, `examples/voice_active_dog.py` | Listen-ask-speak loops. The LLM is instructed that it can perform actions |
 | SunFounder wrappers | `pidog/llm.py`, `pidog/voice_assistant.py`, `pidog/tts.py`, `pidog/stt.py` | Re-exports of `robot_hat` helpers |
 
-Part 1 `config.py` loads keys from `config/secrets.yaml`, environment variables, or legacy files under `~/Development/Custom/pidog/gpt_examples/`. Those secret files were not opened. The Part 1 zip contains only `secrets.yaml.example` with empty keys.
+Part 1 `config.py` loads keys from `config/secrets.yaml`, environment variables, or legacy example key files under the home directory. Those secret files were not opened. The Part 1 zip contains only `secrets.yaml.example` with empty keys.
 
 Design target: local model on Pi 5 / Hailo-10H, cloud as backup, Pi 4 continues if the brain link drops. None of that link or Hailo path exists in Part 1.
 
@@ -195,7 +203,7 @@ SunFounder voice-dog examples likewise wait on the LLM inside the conversation l
 
 `HardwareBody.do_action` calls `self.dog.do_action(...)` then `self.dog.wait_all_done()`. `wait_all_done` busy-waits until leg, head, and tail buffers are empty (`pidog/pidog.py`). `HardwareBody.speak_effect` and `VoiceEngine.speak` also block the caller. `look` queues a head move and does not wait, but the next `do_action` still waits for all parts.
 
-A stop from another thread can set `stopped` and call `body_stop`. `do_action` then notices `stopped` after `wait_all_done` returns. The main loop itself remains inside the wait until the buffers clear.
+A stop from another thread can set `stopped` and call `body_stop`. `do_action` then notices `stopped` after `wait_all_done` returns. The main loop itself remains inside the wait until the buffers clear. During that blocking walk sequence there is no continuous obstacle reassessment. After `stand`, `Runtime._execute` re-reads sensors only for battery sag (`runtime.py` 452–454).
 
 ### 4.3 Hardware ownership
 
@@ -220,13 +228,38 @@ Gaps against the design:
 
 - No physical stop button in software
 - After stop, debug **Clear stop** resumes without her name (`web/app.py`)
-- Design: tipped means legs stay still and she asks for help. Code: `lie_still` commands `do_action("lie")` (`hardware.py`)
+- Design: tipped means legs stay still and she asks for help. Code: `HardwareBody.lie_still` commands `do_action("lie")` directly (`hardware.py` 127–135)
 - Design: held keeps legs still; head, tail, lights, and voice still work. Code: `Referee.apply_protection` blocks every command except lights and stop, and `Runtime.step` returns before behavior runs
-- Design: critical battery lies down slowly and shuts down; if already stopped, held, or tipped, shut down without moving. Code: critical path always `lie` then `request_stop`, and never shuts the Pi down (`runtime.py`)
+- Design: critical battery lies down slowly and shuts down; if already stopped, held, or tipped, shut down without moving. Code never shuts the Pi down. The critical path is traced in section 4.4.1. A requested `lie` is not always an accepted command
 - Design: start every boot stopped, in home mode. Code: `BodyState.stopped` defaults to `False`; `HardwareBody.__init__` commands `lie`
-- `HardwareBody.close` calls `stop_and_lie()`, which moves the dog
-- Walk is allowed whenever a person asks, with obstacle and voltage checks. There is no home/outing mode and no cable sense
-- Wiki records a 2026-12-22 walk click that crashed and rebooted the Pi. That event was not re-tested here
+- `HardwareBody.close` calls `stop_and_lie()`, which is a direct hardware pose command
+- Walk is allowed whenever a person asks, with obstacle and voltage checks. Unknown distance and default 7.6 V can both pass those checks. There is no home/outing mode and no cable sense
+- Historical notes record a 2026-12-22 walk click that crashed and rebooted the Pi. That event was not re-tested here
+
+### 4.4.1 Safety execution paths
+
+These paths distinguish a requested action, an accepted referee command, a direct hardware call, and a verified physical outcome. Physical outcomes remain **unverified on hardware**. Fake-body traces are **automated tests**. Line numbers are from Part 1 `0.1.0`.
+
+Shared gates:
+
+- `Referee.execute` returns false when `state.stopped` is true, unless the command is `clear_stop` (`referee.py` 45–47). **Source.**
+- `HardwareBody.do_action` also returns false when stopped, held, or tipped (`hardware.py` 37–38). **Source.**
+- `Referee.apply_protection` does not check `stopped`. Tipped calls `body.lie_still()`; held calls `body.freeze_legs()`; both return true (`referee.py` 26–36). **Source.**
+- `Runtime.step` returns immediately when `apply_protection` is true, before battery handling (`runtime.py` 168–171). **Source.**
+
+**Critical battery while operating normally.** Not held, not tipped, not stopped. `power.status()` is `critical`. Runtime requests `{"kind": "action", "name": "lie"}` and then `request_stop` (`runtime.py` 181–184). The referee can accept that request. Fake-body trace from stand: history `lie`, `stop`. If hardware posture is already `lie`, `HardwareBody.do_action` returns true without a new `Pidog.do_action` (`hardware.py` 47–48). No OS shutdown. **Source** plus fake-body trace. Hardware pose **unverified**.
+
+**Critical battery while stopped.** Runtime still requests `lie`. `Referee.execute` rejects it. Fake-body trace after `request_stop`: later critical steps added only extra `stop` records, not `lie`. `request_stop` then sets referee reason to `critical battery`, which can hide the earlier `blocked: stopped` reason. Low battery while stopped is also rejected; fake-body trace added no new actions. **Source** plus fake-body trace. The earlier audit statement that critical handling moves an already-stopped dog through this referee path was incorrect.
+
+**Critical battery while held.** Held is confirmed only after 0.8 s (`runtime.py` 161–167). After confirmation, `apply_protection` returns true and `step` never reaches the battery branch. Fake-body trace: repeated `freeze`, `stopped` stayed false, no `lie`. Critical handling is skipped, so the design rule “shut down without moving” is not executed either. During the unconfirmed 0.8 s window, protection is not yet active, so a critical reading can still take the normal critical path. **Source** plus fake-body trace.
+
+**Critical battery while tipped.** Tipped protection runs first. `lie_still` is issued every tipped step. Battery handling is skipped. Fake-body trace: history `lie_still`, `stopped` stayed false. On hardware, `lie_still` is a direct `Pidog.body_stop()` plus `Pidog.do_action("lie")` (`hardware.py` 131–133), not a referee command. **Source** plus fake-body trace. Hardware motion **unverified**.
+
+**Tipped protection while stopped.** `Runtime.step` still calls `apply_protection`. `lie_still` still runs. Fake-body trace: `lie_still` was appended while `stopped` remained true. Fake `lie_still` does not call `do_action`; hardware `lie_still` does. **Source** plus fake-body trace.
+
+**Normal runtime shutdown.** SIGTERM/SIGINT clears `running` (`__main__.py` 22–23). `Runtime.loop` then calls `Runtime.close` (`runtime.py` 263–264, 266–274), which calls `body.close()`. `HardwareBody.close` calls `Pidog.stop_and_lie()` then `Pidog.close()` (`hardware.py` 193–200). `stop_and_lie` moves legs to the lie pose and recenters head and tail (`pidog/pidog.py` 624–630). `Pidog.close` calls `stop_and_lie` again (`pidog/pidog.py` 295). None of that path checks referee stop, held, or tipped. Fake `close` only appends `close`. **Source.** Hardware motion **unverified**.
+
+Low battery while not stopped still requests `lie` through the referee and then continues the step (`runtime.py` 186–187). That request is accepted only if stop and protection allow it.
 
 ### 4.5 Threading and process management
 
@@ -250,15 +283,31 @@ Part 1 drops mind replies if stop happened during `_think`, or if `person_status
 
 `listen_once` discards **all** heard text while `speaking` or for 1 second after speech, including the word stop. Design: ordinary listening may pause while talking; stop-word listening never pauses.
 
-Ultrasonic and touch reads swallow exceptions and keep previous defaults (`touch = "N"`, `distance = -1.0`).
+Ultrasonic and touch reads swallow exceptions. Touch keeps the per-sample default `"N"`. Distance is reset to `-1.0` at the start of each `HardwareBody.read_sensors` call and stays `-1.0` if `read_distance` throws (`hardware.py` 139–153). `Pidog.distance` itself starts at `-1.0` (`pidog/pidog.py` 256). If the ultrasonic thread throws, it logs and exits, leaving the last stored value or that default (`pidog/pidog.py` 579–588). `WorldModel` then stores `obstacle_cm = None` for any distance outside `(0, 200)` (`world.py` 39–43). Walk refuses only a known distance below 30 cm (`runtime.py` 442–446). Fake-body trace: `obstacle_cm = None` authorized `stand`, `forward`, `sit`. Unknown distance is therefore treated as clear. Touch default `"N"` and sound default false do not authorize walking by themselves. Those are noncritical silent failures, except that a missed touch can also miss the 5 s head-hold stop.
 
 ### 4.9 Battery monitoring
 
-`PowerMonitor` keeps a median of readings `>= 5.0 V`. Runtime logs battery about once a minute. Walk refuses below 7.6 V and aborts if voltage sags. Low battery commands lie. Critical commands lie, then stop. There is no cable/home-spot detection, no reserved shutdown budget beyond the critical threshold, and no OS shutdown. Wiki notes evening home-spot cable behavior as an open question. Cable detection was not measured in this task.
+`PowerMonitor` keeps a median of readings `>= 5.0 V`. Runtime logs battery about once a minute. Walk refuses only when voltage is below 7.6 V and aborts if a later reading sags. Low battery requests `lie` through the referee. Critical battery requests `lie`, then stop, unless held or tipped protection already returned from `step`. There is no cable/home-spot detection, no reserved shutdown budget beyond the critical threshold, and no OS shutdown. Historical notes list evening home-spot cable behavior as an open question. Cable detection was not measured in this task. Battery telemetry failure is traced in section 4.9.1.
+
+### 4.9.1 Battery telemetry failure
+
+**Source:**
+
+- `BodyState.battery_v` defaults to `7.6` (`protocol.py` 41).
+- `PowerMonitor.voltage` defaults to `7.6` with an empty sample deque (`power.py` 20–22).
+- `walk_min_voltage` is `7.6` (`config/power.yaml`). Walk allows voltage that is not `< 7.6` (`runtime.py` 447–450).
+- `HardwareBody.read_sensors` keeps the previous `state.battery_v` when both ADC reads fail, and writes a new value only when the sample is `>= 5.0` (`hardware.py` 160–176).
+- `PowerMonitor.read` discards samples `< 5.0`. If any earlier valid samples remain, the previous median stays in force (`power.py` 24–33).
+- Samples have no timestamps. Runtime, walk, and `debug_state` do not check freshness.
+- `Runtime` constructs `PowerMonitor` with `reader=lambda: float(self.body.snapshot().battery_v or 0.0)` (`runtime.py` 34–35), so a retained body default becomes a monitor sample.
+
+**Automated test:** `test_power_discards_low_reads` asserts that a first `0.0` read returns `7.6`. Fake-body trace: default `7.6` V with unknown obstacle authorized walk. `test_walk_refuses_low_battery` uses `7.2` V only.
+
+**Consequence:** until a valid reading arrives, or after later invalid readings, movement can be authorized from unverified voltage sitting on the walk threshold. Recommended future handling, not implemented here: treat unavailable, stale, and invalid measurements as unsafe for walk and for “ok” status; require a fresh timestamped sample; do not default to the walk threshold. Hardware ADC behavior remains **unverified**.
 
 ### 4.10 Memory ownership
 
-SQLite lives on the Pi 4 path `data/mind.db` under the application root. That matches the design rule that memory stays on the dog. The Pi 5 does not exist in this code, so there is no split ownership yet. Face embeddings are stored in the same database. Event expiry runs only at process close. No backup job exists. Live database contents were not read.
+SQLite lives on the Pi 4 path `data/mind.db` under the application root. That matches the design rule that memory stays on the dog. The Pi 5 does not exist in this code, so there is no split ownership yet. Face embeddings are stored in the same database. Event expiry runs only at process close. No backup job exists. Design places event-log backups in Phase 2 and nightly summaries in Phase 6. Live database contents were not read. Any later preservation must use a consistent SQLite backup, not a casual file copy; see the migration recommendations.
 
 ### 4.11 AI provider integration
 
@@ -270,15 +319,15 @@ SunFounder examples give the model action authority. Part 1 correctly keeps the 
 
 `start_debug_server` binds `0.0.0.0:8765`. There is no login. Any host that can reach the port can read state, fetch `/camera.jpg`, stop, clear stop, sit/stand/lie, walk from `/debug`, edit facts, and reset learning. Design: controls need a login separate from viewing; only trusted devices reach the page.
 
-No TLS. Tailscale is recorded on the wiki as not installed on PiDog.
+No TLS. Historical notes say a private overlay network is not installed on the robot. That was not re-verified.
 
 ### 4.13 Configuration management
 
-YAML exists for character, model, power, and retention. Many safety numbers remain literals in code: 5 s head-hold stop, 0.8 s held confirm, 3 degree look deadband, 30 cm walk obstacle, IMU held/tipped thresholds, 8 Hz loop. Scripts hardcode `/home/steve/...` and device names. There is no config schema or environment overlay.
+YAML exists for character, model, power, and retention. Many safety numbers remain literals in code: 5 s head-hold stop, 0.8 s held confirm, 3 degree look deadband, 30 cm walk obstacle, IMU held/tipped thresholds, 8 Hz loop. Scripts hardcode a local service-account home and device names. There is no config schema or environment overlay.
 
 ### 4.14 Hardcoded hardware and environment assumptions
 
-Examples: USB mic match on `"USB"` in the device name; Pulse sink `alsa_output.platform-soc_sound.stereo-fallback`; capture device `pcmC4D0c`; user `steve`; camera start before mic because Vilib forks; Piper models in `~/.piper_models`; face models in `data/models`. These match one robot. They will break a second machine or a renamed user.
+Examples: USB mic match on `"USB"` in the device name; Pulse sink `alsa_output.platform-soc_sound.stereo-fallback`; capture device `pcmC4D0c`; a hardcoded local service account; camera start before mic because Vilib forks; Piper models in `~/.piper_models`; face models in `data/models`. These match one robot. They will break a second machine or a renamed user.
 
 ### 4.15 Separation of body, life, and brain
 
@@ -315,7 +364,9 @@ What they actually verify:
 - Runtime touch wag, person keeps awake, debug stop then command ignored
 - Power monitor discards reads below 5 V
 - Face/relationship store helpers; name enroll; walk blocked by obstacle or low battery
-- Part 1 stop ordering, held/tipped move blocking, critical battery block, interrupted hardware pose marked unknown
+- Part 1 stop ordering, held/tipped move blocking, critical battery block after an initial stop, interrupted hardware pose marked unknown
+
+Additional fake-body path traces run for this revision, outside the original 75-test suite: critical `lie` accepted when free; critical `lie` rejected while stopped; confirmed held skips battery handling; tipped while stopped still records `lie_still`; unknown obstacle and default 7.6 V authorize walk. The original suite was re-run on this correction pass: **75 passed**.
 
 What they do not verify:
 
@@ -328,6 +379,8 @@ What they do not verify:
 - Camera, Vosk, Piper, Gemini
 - Persistent memory migration
 - Hardware verification of any kind
+- Hardware `lie_still` or `stop_and_lie` while stopped, held, or tipped
+- Walk refusal when distance or battery telemetry is missing
 
 `scripts/run_local_tests.py` runs only a subset of `test_mind.py` and was not used as the official result.
 
@@ -351,7 +404,7 @@ Useful foundations in Part 1: fake body, referee skeleton, self-noise filter, wo
 
 Must change before Version 1: process split, non-blocking body loop, stop that always wins including during speech and shutdown, home/outing, watchdog and expiry, authenticated controls, Pi 5 brain link.
 
-Must build: home and outing modes, watchdog and command expiry, getting used to things, temperament, emotion, intentions, brain link, nightly summary and backups, logging and replay.
+Must build: home and outing modes, watchdog and command expiry, getting used to things, temperament, emotion, intentions, brain link, Phase 2 memory backups, Phase 6 nightly summaries, logging and replay. Significance scoring is Phase 5.
 
 SunFounder `pidog` 1.4.0 should remain the hardware driver behind the body service. Vendor example loops and `pidog-control` direct `Pidog()` use should stay out of the runtime path.
 

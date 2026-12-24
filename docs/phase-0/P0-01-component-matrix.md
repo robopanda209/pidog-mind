@@ -8,6 +8,10 @@ Disposition meanings: **KEEP** meets the intended requirement; **MODIFY** is a u
 
 Hardware verification for every component: **not performed**. This task forbade physical movement. Fake-body tests are noted separately.
 
+Evidence classes: **source** from Part 1 or GitHub; **automated test** from Part 1 pytest or a fake-body path trace; **historical** notes; **hardware** unverified.
+
+Approved phase placement used below: Phase 2 includes the event log and memory backups; Phase 5 includes significance scoring; Phase 6 includes nightly summaries. Component 28 stays one combined part whose delivery spans Phase 2 and Phase 6. The approved count remains 33.
+
 ## Summary
 
 | # | Component | Disposition | Phase |
@@ -39,7 +43,7 @@ Hardware verification for every component: **not performed**. This task forbade 
 | 25 | Facts and beliefs | MODIFY | 6 |
 | 26 | Relationships | MODIFY | 7 |
 | 27 | Face learning and first meeting | MODIFY | 7 |
-| 28 | Nightly summary and backups | BUILD | 6 |
+| 28 | Nightly summary and backups | BUILD | 2 and 6 |
 | 29 | Debug page | MODIFY | 1 |
 | 30 | Access and security | REPLACE | 1 |
 | 31 | Fake body | MODIFY | 1 |
@@ -61,7 +65,7 @@ Counts: KEEP 0, MODIFY 21, REPLACE 3, BUILD 9.
 | Classes and functions | `HardwareBody`, `Body`, `BodyState`, `Pidog.do_action`, `wait_all_done`, `read_distance`, `get_battery_voltage` |
 | Current capabilities | Single in-process owner; reports posture, moving, speaking, battery; reads raw sensors |
 | Missing requirements | Own process with top priority; survive a life/brain crash; never slowed by camera or debug work; boot without treating init as a finished safe state |
-| Known defects | `HardwareBody.__init__` constructs `Pidog()` and commands `lie`. `do_action` blocks on `wait_all_done`. `Pidog.speak` kills PulseAudio |
+| Known defects | `HardwareBody.__init__` constructs `Pidog()` and commands `lie`. `do_action` blocks on `wait_all_done`. `HardwareBody.close` calls `stop_and_lie`. `Pidog.speak` kills PulseAudio |
 | Dependencies | `pidog` 1.4.0, `robot_hat` |
 | Test coverage | Fake `Pidog` in `test_real_body_retries_a_pose_that_was_cut_short`. No process-isolation test |
 | Hardware verification | Not performed |
@@ -74,16 +78,16 @@ Counts: KEEP 0, MODIFY 21, REPLACE 3, BUILD 9.
 | Field | Assessment |
 | --- | --- |
 | Existing implementation | Partial. Median battery monitor, idle sleep flag, low/critical thresholds |
-| File paths | `pidog_mind/body/power.py`, `runtime.py`, `config/power.yaml` |
-| Classes and functions | `PowerMonitor.read`, `status`, `should_log`; `Runtime.step` sleep and battery branches |
-| Current capabilities | Discards ADC reads below 5 V; logs voltage; sleep after idle unless a person is present; wake on touch, sound, or person; low battery lies; walk refuses below 7.6 V |
-| Missing requirements | Warn on low battery; slow lie then OS shutdown on critical; if stopped/held/tipped, shut down without moving; keep a shutdown reserve; turn vision down in sleep |
-| Known defects | Critical path commands `lie` then stop, including when already stopped (`Runtime.step`). No shutdown. Sleep is a flag; vision keeps running |
+| File paths | `pidog_mind/body/power.py`, `protocol.py`, `hardware.py`, `runtime.py`, `config/power.yaml` |
+| Classes and functions | `PowerMonitor.read`, `status`, `should_log`; `BodyState.battery_v`; `HardwareBody.read_sensors`; `Runtime.step` sleep and battery branches; `Runtime._execute` walk voltage check |
+| Current capabilities | Discards ADC reads below 5 V; logs voltage; sleep after idle unless a person is present; wake on touch, sound, or person; low battery requests `lie` through the referee; walk refuses below 7.6 V |
+| Missing requirements | Warn on low battery; slow lie then OS shutdown on critical; if stopped/held/tipped, shut down without moving; keep a shutdown reserve; refuse walk on unavailable, stale, or invalid voltage; turn vision down in sleep |
+| Known defects | **Source:** `Runtime.step` requests `lie` on critical battery (`runtime.py` 181–184). If already stopped, `Referee.execute` rejects that request (`referee.py` 45–47); fake-body trace recorded no `lie`. If confirmed held or tipped, `apply_protection` returns before battery handling (`runtime.py` 168–171). Defaults are 7.6 V in `BodyState` and `PowerMonitor`, equal to the walk threshold. Failed reads keep earlier values. No sample timestamps. No shutdown. Sleep is a flag; vision keeps running |
 | Dependencies | `robot_hat.device.get_battery_voltage` |
-| Test coverage | `test_power_discards_low_reads`, `test_person_keeps_dog_awake`, `test_walk_refuses_low_battery`, `test_critical_battery_blocks` |
+| Test coverage | `test_power_discards_low_reads` (invalid first read returns 7.6), `test_person_keeps_dog_awake`, `test_walk_refuses_low_battery` (7.2 V), `test_critical_battery_blocks` (starts from stop). No stale-telemetry test |
 | Hardware verification | Not performed |
 | Disposition | MODIFY |
-| Reason | Voltage filtering and idle sleep exist. Shutdown policy and “do not move if already stopped” do not |
+| Reason | Voltage filtering and idle sleep exist. Shutdown policy, held/tipped critical handling, and verified battery telemetry do not. Referee stopped-state rejection of the critical `lie` request does exist |
 | Phase | 1 |
 
 ### 3. Home and outing modes
@@ -93,11 +97,11 @@ Counts: KEEP 0, MODIFY 21, REPLACE 3, BUILD 9.
 | Existing implementation | None. `power.yaml` has `home_posture: lie` and `cable_expected_evenings: true`, unused as modes |
 | File paths | `config/power.yaml`, `runtime.py` (`HardwareBody(allow_walk=True)`), `web/app.py` Walk button |
 | Classes and functions | `Runtime._execute` walk branch |
-| Current capabilities | Walk is a short outing if a person asks, obstacle ≥ 30 cm, battery ≥ 7.6 V |
+| Current capabilities | Walk is a short outing if a person asks. A known obstacle ≥ 30 cm and battery ≥ 7.6 V pass the current checks. Unknown distance and default 7.6 V also pass |
 | Missing requirements | Home vs outing; boot in home; walk only in outing; cable uncertain means no walk; outing ends on pickup, stop, low battery, timeout, restart, or lost person |
-| Known defects | Walk allowed on the debug page with no mode check. Wiki records a 2026-12-22 walk reboot; not re-tested |
+| Known defects | Walk allowed on the debug page with no mode check. Historical notes record a 2026-12-22 walk reboot; not re-tested |
 | Dependencies | Cable detection hardware path unknown; not measured |
-| Test coverage | Obstacle and battery walk tests only |
+| Test coverage | Known-obstacle and 7.2 V walk tests only. No unknown-distance or default-voltage test |
 | Hardware verification | Not performed |
 | Disposition | BUILD |
 | Reason | No mode state machine and no cable sense in code |
@@ -127,9 +131,9 @@ Counts: KEEP 0, MODIFY 21, REPLACE 3, BUILD 9.
 | Existing implementation | Partial. Held freeze, tipped lie, walk obstacle check at walk start, sound turn in behavior selection |
 | File paths | `runtime.py`, `referee.py`, `hardware.py`, `mind/behavior.py` |
 | Classes and functions | `apply_protection`, `freeze_legs`, `lie_still`, walk obstacle check, sound look |
-| Current capabilities | Held after 0.8 s freezes legs; tipped lies; walk refused if closer than 30 cm; recent sound can turn the head |
-| Missing requirements | Reflex path that skips thinking; continuous close-obstacle stop while walking; tipped legs still plus ask for help; loud-sound look unless own noise or habituated |
-| Known defects | Tipped `lie_still` moves the legs. Held blocks head, tail, and voice. Obstacle check is not a walking watchdog. Sound turn is behavior, not a reflex |
+| Current capabilities | Held after 0.8 s freezes legs; tipped calls `lie_still`; walk refused if a known distance is closer than 30 cm; recent sound can turn the head |
+| Missing requirements | Reflex path that skips thinking; continuous close-obstacle stop while walking; tipped legs still plus ask for help; refuse walk when distance is unknown; loud-sound look unless own noise or habituated |
+| Known defects | **Source:** `HardwareBody.lie_still` calls `do_action("lie")` directly and does not check `stopped` (`hardware.py` 127–135). Held blocks head, tail, and voice. Unknown distance becomes `obstacle_cm = None` and does not block walk (`world.py` 39–43, `runtime.py` 442–446). Obstacle check is not a walking watchdog. `do_action` blocks in `wait_all_done` with no further distance check. Sound turn is behavior, not a reflex |
 | Dependencies | IMU, ultrasonic, sound direction |
 | Test coverage | Held/tipped fake-body tests. No walking-obstacle interrupt test on hardware |
 | Hardware verification | Not performed |
@@ -144,9 +148,9 @@ Counts: KEEP 0, MODIFY 21, REPLACE 3, BUILD 9.
 | Existing implementation | Partial. One `Referee` owns execute/stop/protection |
 | File paths | `pidog_mind/body/referee.py` |
 | Classes and functions | `Referee.stop`, `clear_stop`, `apply_protection`, `execute` |
-| Current capabilities | Stop blocks actions; protection blocks most commands; lights still allowed while protected |
-| Missing requirements | Per-part ownership of legs, head, tail, voice, lights; priority stop > reflexes > behavior; look-at target with expressions layered on top; resume only after a fresh safety check |
-| Known defects | Protection is a single flag that blocks head and voice. Voice `say` is executed by `Runtime._execute`, not by the referee |
+| Current capabilities | Stop blocks referee actions, including a requested critical-battery `lie`; protection blocks most commands; lights still allowed while protected |
+| Missing requirements | Per-part ownership of legs, head, tail, voice, lights; priority stop > reflexes > behavior; look-at target with expressions layered on top; resume only after a fresh safety check; close and `lie_still` must honor the same stop rule |
+| Known defects | **Source:** `Referee.execute` enforces `state.stopped` (`referee.py` 45–47). `apply_protection` does not (`referee.py` 26–36). `HardwareBody.lie_still` and `HardwareBody.close` bypass the referee. Protection is a single flag that blocks head and voice. Voice `say` is executed by `Runtime._execute`, not by the referee |
 | Dependencies | `Body` protocol |
 | Test coverage | `test_stop_blocks_actions`, `test_protection_beats_action`, `test_stop_while_held_still_freezes` |
 | Hardware verification | Not performed |
@@ -201,7 +205,7 @@ Counts: KEEP 0, MODIFY 21, REPLACE 3, BUILD 9.
 | Classes and functions | `SelfNoiseFilter.apply`, `WorldModel.update`, `HardwareBody.read_sensors` |
 | Current capabilities | Touch, distance, sound, face/person counts; ignore sound while moving or speaking |
 | Missing requirements | Stop-word listen never pauses; pickup as a perception event with reliability data; ignore walking shake beyond the held-while-moving drop |
-| Known defects | All STT, including “stop”, is discarded while speaking. Sensor exceptions become silent defaults |
+| Known defects | All STT, including “stop”, is discarded while speaking. Ultrasonic exceptions become `-1.0`, which later looks like no obstacle. Touch and sound exceptions become non-walking defaults |
 | Dependencies | PiDog sensors, Vilib, Vosk |
 | Test coverage | `test_self_noise_filter_ignores_own_sound`, `test_world_touch_and_arrival` |
 | Hardware verification | Not performed |
@@ -250,9 +254,9 @@ Counts: KEEP 0, MODIFY 21, REPLACE 3, BUILD 9.
 | Existing implementation | Partial. Timestamped presence, sound, obstacle, touch, posture |
 | File paths | `perception/world.py` |
 | Classes and functions | `WorldModel.update`, `snapshot` |
-| Current capabilities | Two-hit person present; 20 s hold after last sighting; sound age and bearing; obstacle cm |
-| Missing requirements | Confidence; interesting-things list; anonymous stranger for the visit only; “lost for two seconds is not gone” as an explicit rule beyond the 20 s hold |
-| Known defects | `person_hits` resets to 0 on a single miss, then presence still holds 20 s from last seen. No object list |
+| Current capabilities | Two-hit person present; 20 s hold after last sighting; sound age and bearing; obstacle cm when distance is inside `(0, 200)` |
+| Missing requirements | Confidence; interesting-things list; anonymous stranger for the visit only; “lost for two seconds is not gone” as an explicit rule beyond the 20 s hold; unknown or stale distance kept distinct from “clear” |
+| Known defects | **Source:** failed or out-of-range distance stores `obstacle_cm = None` (`world.py` 39–43). `person_hits` resets to 0 on a single miss, then presence still holds 20 s from last seen. No object list. No distance timestamp |
 | Dependencies | Perception |
 | Test coverage | `test_world_touch_and_arrival` |
 | Hardware verification | Not performed |
@@ -391,7 +395,7 @@ Counts: KEEP 0, MODIFY 21, REPLACE 3, BUILD 9.
 | File paths | `memory/learning.py`, `memory/store.py`, `web/app.py` |
 | Classes and functions | `Learner.observe`, `drift`, `reset`, `weights` |
 | Current capabilities | Touch updates petting weight; weights shown on debug state; reset endpoint |
-| Missing requirements | Learn only from likely causes; more preference kinds such as pet location and play time |
+| Missing requirements | Learn only from likely causes; more preference kinds such as pet location and play time. Significance scoring is also Phase 5 work, owned with the event log rather than this weight table |
 | Known defects | `Runtime.step` calls `observe("touch", pleasant=...)` for left/right/slide without a cause filter. Drift runs every step at 0.02 toward default |
 | Dependencies | SQLite preferences table |
 | Test coverage | `test_learning_and_reset` |
@@ -467,13 +471,13 @@ Counts: KEEP 0, MODIFY 21, REPLACE 3, BUILD 9.
 | File paths | `memory/store.py`, `config/retention.yaml` |
 | Classes and functions | `MemoryStore.add_event`, `recent_events`, `expire` |
 | Current capabilities | Runtime writes stop, touch, sound, arrival, heard, battery, and other events |
-| Missing requirements | Significance scores; raw sensor logs with day-scale retention; backups as soon as the log exists; expire while running |
-| Known defects | `expire` runs only in `Runtime.close`. Raw sensor retention is unused |
+| Missing requirements | Raw sensor logs with day-scale retention; backups as soon as the log exists (Phase 2); expire while running. Significance scores are Phase 5, not Phase 2 |
+| Known defects | `expire` runs only in `Runtime.close`. Raw sensor retention is unused. No backup job |
 | Dependencies | SQLite |
 | Test coverage | Indirect through runtime tests that read `recent_events` |
 | Hardware verification | Not performed. Live DB not opened |
 | Disposition | MODIFY |
-| Reason | A local event log exists. Significance, retention jobs, and backup do not |
+| Reason | A local event log exists. Retention jobs and Phase 2 backups do not. Significance scoring belongs to Phase 5 |
 | Phase | 2 |
 
 ### 25. Facts and beliefs
@@ -535,14 +539,14 @@ Counts: KEEP 0, MODIFY 21, REPLACE 3, BUILD 9.
 | File paths | `config/retention.yaml` |
 | Classes and functions | None |
 | Current capabilities | Event rows remain until close-time expiry |
-| Missing requirements | Sleep-time summaries on Pi 5 or Bench; write-back; backups that retry and never block the dog |
-| Known defects | Wiki notes Tailscale is not on PiDog, so Bench backup path is also unready. Not re-verified |
-| Dependencies | Event log, network to Bench or Pi 5 |
+| Missing requirements | Phase 2: memory backups that retry and never block the dog, starting as soon as the event log exists. Phase 6: sleep-time summaries on Pi 5 or the offline summary host; write-back |
+| Known defects | No backup job and no summary job. Historical notes say the private overlay network is not on the robot, so an off-dog backup path is also unready. Not re-verified |
+| Dependencies | Event log, network to an off-dog backup or summary host |
 | Test coverage | None |
 | Hardware verification | Not performed |
 | Disposition | BUILD |
-| Reason | No summary or backup job exists |
-| Phase | 6 |
+| Reason | Combined component. Backup delivery starts in Phase 2 with the event log. Nightly summaries are Phase 6 |
+| Phase | 2 and 6 |
 
 ---
 
@@ -591,7 +595,7 @@ Counts: KEEP 0, MODIFY 21, REPLACE 3, BUILD 9.
 | Classes and functions | `FakeBody` |
 | Current capabilities | Records action history; honors stop/held/tipped; used by all Part 1 tests |
 | Missing requirements | Whole three-service system runnable on a PC; print actions as the design describes |
-| Known defects | Fake body is enough for the current monolith tests. It does not yet stand in for a body service |
+| Known defects | Fake body is enough for the current monolith tests. It does not yet stand in for a body service. `FakeBody.lie_still` does not call `do_action`. `FakeBody.close` does not call `stop_and_lie` |
 | Dependencies | None beyond Python |
 | Test coverage | Used by the 75 passing tests |
 | Hardware verification | Not applicable |
@@ -623,9 +627,9 @@ Counts: KEEP 0, MODIFY 21, REPLACE 3, BUILD 9.
 | Existing implementation | Partial. Some rules are scattered through runtime, referee, and command parse |
 | File paths | `runtime.py`, `referee.py`, `commands.py`, `llm/intents.py` |
 | Classes and functions | Stop handling, walk checks, intent allow-list, quiet hours |
-| Current capabilities | Stop beats later commands in Part 1 tests; walk blocked by obstacle/battery; mind cannot command walk; quiet hours reduce greet speech |
+| Current capabilities | Stop beats later commands in Part 1 tests; walk blocked by a known close obstacle or a measured voltage below 7.6 V; mind cannot command walk; quiet hours reduce greet speech |
 | Missing requirements | One immutable rule list checked on every referee and behavior choice; home/outing; no bark at sound; audio to a model only after the name; no raw A/V kept; strangers forgotten; learning cannot change safety |
-| Known defects | Rules are not centralized. Several design rules are absent, including boot home mode and shutdown-without-move |
+| Known defects | Rules are not centralized. Several design rules are absent, including boot home mode, OS shutdown, and shutdown-without-move on tipped or close. Referee rejection of actions while stopped is present and must not be described as missing |
 | Dependencies | All safety components |
 | Test coverage | Partial, via stop/walk/intent tests |
 | Hardware verification | Not performed |
