@@ -2,4 +2,11 @@
 
 No Raspberry Pi 4 measurement files are present yet.
 
-This directory is reserved for sanitized numerical JSON from `run_benchmarks.py`. Do not place audio, images, credentials, hostnames, or network addresses here.
+Each future run writes a unique directory here:
+
+```text
+results/<run-id>/manifest.json
+results/<run-id>/<scenario>-r<repeat>.json
+```
+
+Do not overwrite an existing run directory. Do not place audio, images, credentials, hostnames, or network addresses here.

@@ -12,29 +12,26 @@ Safe defaults:
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from identity import assert_raspberry_pi_4
 from metrics import Sampler, summarize
-from safety import (
-    SafetyError,
-    abort_if_unsafe,
-    assert_linux_pi_environment,
-    assert_no_forbidden_modules_loaded,
-    read_temp_c,
-)
+from results_store import ResultStore
+from safety import SafetyError, assert_no_forbidden_modules_loaded, evaluate_safety
+from version import TOOL_VERSION
 from workloads import (
     CameraWorkload,
     DashboardWorkload,
     PiperWorkload,
+    SchedulerProbe,
     SpeechWorkload,
     SqliteWorkload,
-    measure_loop_delay,
+    classify_scenario,
 )
 
 
@@ -53,26 +50,50 @@ SCENARIOS = {
     "L": "Simulated high-demand workload",
 }
 
+TOOL_DIR = Path(__file__).resolve().parent
+DEFAULT_OUT = TOOL_DIR / "results"
 
-def build_workloads(scenario: str, workdir: Path):
+
+def build_workloads(
+    scenario: str,
+    workdir: Path,
+    created_files: set[Path],
+    factories: dict[str, Callable[..., Any]] | None = None,
+):
+    factories = factories or {}
     items = []
+    camera_factory = factories.get("camera", CameraWorkload)
+    speech_factory = factories.get("speech", SpeechWorkload)
+    piper_factory = factories.get("piper", PiperWorkload)
+    dash_factory = factories.get("dashboard", DashboardWorkload)
+    sqlite_factory = factories.get("sqlite", SqliteWorkload)
     if scenario == "B":
-        items.append(CameraWorkload("capture"))
+        items.append(camera_factory("capture"))
     if scenario == "C":
-        items.append(CameraWorkload("motion"))
+        items.append(camera_factory("motion"))
     if scenario in {"D", "I", "J", "K"}:
-        items.append(CameraWorkload("person"))
+        items.append(camera_factory("person"))
     if scenario in {"E", "L"}:
-        items.append(CameraWorkload("face"))
+        items.append(camera_factory("face"))
     if scenario in {"F", "I", "J", "K", "L"}:
-        items.append(SpeechWorkload())
+        items.append(speech_factory())
     if scenario in {"G", "L"}:
-        items.append(PiperWorkload())
+        items.append(piper_factory())
     if scenario in {"H", "J", "K", "L"}:
-        items.append(DashboardWorkload(0.4 if scenario != "L" else 0.2))
+        items.append(dash_factory(0.4 if scenario != "L" else 0.2))
     if scenario in {"K", "L"}:
-        items.append(SqliteWorkload(workdir / "p0_02_scratch.db"))
+        items.append(sqlite_factory(workdir, created_files))
     return items
+
+
+def _monitor(sampler: Sampler | None, missing_policy: str) -> dict[str, Any]:
+    if sampler is None:
+        probe = Sampler()
+        row = probe.sample()
+    else:
+        row = sampler.sample()
+    evaluate_safety(row.get("temp_c"), row.get("throttled"), missing_policy=missing_policy)
+    return row
 
 
 def run_one(
@@ -80,84 +101,99 @@ def run_one(
     duration_s: float,
     stabilize_s: float,
     workdir: Path,
-) -> dict:
-    assert_no_forbidden_modules_loaded()
-    abort_if_unsafe(read_temp_c(), None)
+    missing_policy: str = "abort",
+    factories: dict[str, Callable[..., Any]] | None = None,
+    sampler_factory: Callable[[], Sampler] | None = None,
+    clock: Callable[[], float] | None = None,
+    sleeper: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    clock = clock or time.monotonic
+    sleeper = sleeper or time.sleep
+    sampler_factory = sampler_factory or Sampler
+    created_files: set[Path] = set()
     workloads = []
-    unavailable = None
-    try:
-        workloads = build_workloads(scenario, workdir)
+    aborted = False
+    abort_reason = None
+    scheduler = SchedulerProbe(clock=clock)
+    sampler = sampler_factory()
+    series: list[dict[str, Any]] = []
+
+    def cleanup() -> list[str]:
+        leftovers = []
         for item in workloads:
-            item.start()
+            try:
+                item.stop()
+            except Exception as exc:
+                leftovers.append(f"{item.name}:{type(exc).__name__}")
+            if item.workers_alive():
+                leftovers.append(item.name)
+        scheduler.stop()
+        return leftovers
+
+    try:
+        _monitor(sampler, missing_policy)
+        workloads = build_workloads(scenario, workdir, created_files, factories)
+        for item in workloads:
+            try:
+                item.start()
+            except Exception as exc:
+                item.startup_failures.append(str(exc))
+            _monitor(sampler, missing_policy)
+        stabilize_end = clock() + stabilize_s
+        while clock() < stabilize_end:
+            series.append(_monitor(sampler, missing_policy))
+            sleeper(0.2)
+        for item in workloads:
+            item.reset_measurement()
+        sampler = sampler_factory()
+        series = []
+        scheduler = SchedulerProbe(clock=clock)
+        scheduler.start()
+        measure_end = clock() + duration_s
+        while clock() < measure_end:
+            series.append(_monitor(sampler, missing_policy))
+            sleeper(1.0)
     except SafetyError as exc:
-        unavailable = str(exc)
-        for item in workloads:
-            item.stop()
-        return {
-            "scenario": scenario,
-            "name": SCENARIOS[scenario],
-            "status": "unavailable",
-            "reason": unavailable,
-        }
-
-    time.sleep(stabilize_s)
-    sampler = Sampler()
-    started = time.time()
-    rows = []
-    try:
-        while time.time() - started < duration_s:
-            row = sampler.sample()
-            rows.append(row)
-            abort_if_unsafe(row.get("temp_c"), row.get("throttled"))
-            time.sleep(1.0)
-        loop_delay = measure_loop_delay(min(10.0, duration_s), hz=8.0)
+        aborted = True
+        abort_reason = str(exc)
+    except KeyboardInterrupt:
+        aborted = True
+        abort_reason = "keyboard interrupt"
+        raise
     finally:
-        for item in workloads:
-            item.stop()
+        leftovers = cleanup()
 
-    workload_summaries = []
-    latencies: list[float] = []
-    frames = 0
-    dropped = 0
-    errors: list[str] = []
-    fps_values = []
-    for item in workloads:
-        snap = item.snapshot()
-        workload_summaries.append(
-            {
-                "type": type(item).__name__,
-                "frames": snap["frames"],
-                "dropped": snap["dropped"],
-                "fps": snap.get("fps"),
-                "errors": snap["errors"][:20],
-                "latency_ms": summarize(snap["latency_ms"]),
-            }
-        )
-        latencies.extend(snap["latency_ms"])
-        frames += snap["frames"]
-        dropped += snap["dropped"]
-        errors.extend(snap["errors"])
-        if snap.get("fps") is not None:
-            fps_values.append(snap["fps"])
-
-    status = "measured"
-    if workloads and frames == 0 and scenario != "A":
-        status = "unavailable"
+    snapshots = [item.snapshot() for item in workloads]
+    if leftovers:
+        aborted = True
+        abort_reason = abort_reason or ("workers not released: " + ", ".join(leftovers))
+        for snap in snapshots:
+            if snap["name"] in leftovers or snap.get("workers_alive"):
+                snap["status"] = "failed"
+                snap["unexpected_termination"] = True
+    status = classify_scenario([snap["status"] for snap in snapshots], aborted=aborted)
+    delay_samples = list(scheduler.samples_ms)
     return {
         "scenario": scenario,
         "name": SCENARIOS[scenario],
         "status": status,
+        "abort_reason": abort_reason,
         "duration_s": duration_s,
         "stabilize_s": stabilize_s,
+        "tool_version": TOOL_VERSION,
         "metrics": sampler.summary(),
-        "event_loop_delay_ms": summarize(loop_delay),
-        "workloads": workload_summaries,
-        "frames": frames,
-        "dropped": dropped,
-        "fps": None if not fps_values else sum(fps_values) / len(fps_values),
-        "latency_ms": summarize(latencies),
-        "errors": errors[:50],
-        "sample_preview_count": len(rows),
+        "time_series": series,
+        "event_loop_delay_ms": summarize(delay_samples),
+        "event_loop_delay_samples_ms": delay_samples,
+        "workloads": snapshots,
+        "workers_released": not leftovers,
+        "combined_fps": None,
+        "combined_latency_ms": None,
+        "notes": [
+            "Workload metrics are reported separately.",
+            "Camera capture FPS is omitted unless a reliable new-frame signal exists.",
+            "Dashboard figures are from a synthetic localhost simulation.",
+        ],
     }
 
 
@@ -169,14 +205,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stabilize", type=float, default=10.0)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--workdir", type=Path, default=Path("/tmp/p0-02-bench"))
-    parser.add_argument("--out", type=Path, default=Path("tools/benchmarks/p0_02/results"))
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--run-id", default=None)
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     try:
-        assert_linux_pi_environment()
+        model = assert_raspberry_pi_4()
         assert_no_forbidden_modules_loaded()
     except SafetyError as exc:
         print(str(exc), file=sys.stderr)
@@ -184,26 +221,40 @@ def main() -> int:
 
     scenarios = sorted(SCENARIOS) if args.all or not args.scenario else [args.scenario]
     args.workdir.mkdir(parents=True, exist_ok=True)
-    args.out.mkdir(parents=True, exist_ok=True)
-    report = {
-        "task": "P0-02",
-        "started_utc": datetime.now(timezone.utc).isoformat(),
+    config = {
+        "scenarios": scenarios,
         "duration_s": args.duration,
         "stabilize_s": args.stabilize,
         "repeats": args.repeats,
-        "results": [],
+        "hardware_model": model,
+        "missing_telemetry_policy": "abort",
     }
-    for scenario in scenarios:
-        repeats = args.repeats if scenario in {"J", "K", "L"} else 1
-        for repeat in range(1, repeats + 1):
-            result = run_one(scenario, args.duration, args.stabilize, args.workdir)
-            result["repeat"] = repeat
-            report["results"].append(result)
-            print(f"{scenario} repeat {repeat}: {result['status']}")
-    report["finished_utc"] = datetime.now(timezone.utc).isoformat()
-    out_path = args.out / "p0-02-results.json"
-    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(f"wrote {out_path}")
+    store = ResultStore(args.out, run_id=args.run_id, config=config)
+    interrupted = False
+    try:
+        for scenario in scenarios:
+            repeats = args.repeats if scenario in {"J", "K", "L"} else 1
+            for repeat in range(1, repeats + 1):
+                result = run_one(scenario, args.duration, args.stabilize, args.workdir)
+                result["repeat"] = repeat
+                store.save_scenario(result)
+                print(f"{scenario} repeat {repeat}: {result['status']}")
+                if not result.get("workers_released", True):
+                    store.write_manifest(status="aborted", extra={"reason": result.get("abort_reason")})
+                    print("Aborting remaining scenarios because workers were not released", file=sys.stderr)
+                    return 3
+                if result["status"] == "aborted":
+                    store.write_manifest(status="aborted", extra={"reason": result.get("abort_reason")})
+                    return 4
+    except KeyboardInterrupt:
+        interrupted = True
+        store.write_manifest(status="interrupted")
+        print("Interrupted; partial results preserved in", store.run_dir, file=sys.stderr)
+        return 130
+    finally:
+        if not interrupted:
+            store.write_manifest(status="completed")
+    print(f"wrote {store.run_dir}")
     return 0
 
 

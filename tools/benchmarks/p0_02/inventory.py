@@ -16,11 +16,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from safety import (
-    SafetyError,
-    assert_linux_pi_environment,
-    assert_no_forbidden_modules_loaded,
-)
+from identity import assert_raspberry_pi_4
+from safety import SafetyError, assert_no_forbidden_modules_loaded
 
 
 def _run(command: list[str]) -> str:
@@ -50,9 +47,8 @@ def _python_module(name: str) -> dict[str, str | bool]:
 
 
 def collect() -> dict:
-    assert_linux_pi_environment()
+    model = assert_raspberry_pi_4()
     assert_no_forbidden_modules_loaded()
-    model = _read("/proc/device-tree/model").replace("\x00", "")
     meminfo = _read("/proc/meminfo")
     mem_total_kb = ""
     for line in meminfo.splitlines():

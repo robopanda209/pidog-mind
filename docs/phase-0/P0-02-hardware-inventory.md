@@ -5,6 +5,7 @@
 | Phase | 0 — Foundation |
 | Task | P0-02 Raspberry Pi 4 Performance Benchmarks |
 | Date | 2026-12-23 |
+| Tooling revision | P0-02 corrections CR-01 through CR-08 |
 | Application source modified | No |
 | Physical movement commanded | No |
 | `Pidog()` instantiated | No |
@@ -63,7 +64,7 @@ These could not be observed live:
 - Current CPU governor, background updates, or desktop session load
 - Ambient temperature and whether the robot is on battery or cable power
 
-When the Pi is reachable, `tools/benchmarks/p0_02/inventory.py` records model, RAM, OS, kernel, Python, governor, frequency, storage, temperature, throttle bits, selected services, and whether vision/voice modules import. It omits network addresses and does not open the live database.
+When the Pi is reachable, `tools/benchmarks/p0_02/inventory.py` first validates Linux device-tree identity. It accepts only a Raspberry Pi 4 Model B. It rejects non-Linux hosts, ordinary Linux computers, Raspberry Pi 5, other Pi models, and missing or unrecognized identification. After that check it records model, RAM, OS, kernel, Python, governor, frequency, storage, temperature, throttle bits, selected services, and whether vision/voice modules import. It omits network addresses and does not open the live database.
 
 ## 4. Safety handling during this attempt
 

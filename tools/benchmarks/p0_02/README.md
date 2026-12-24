@@ -2,20 +2,24 @@
 
 These scripts measure Pi 4 capacity for Nori. They are meant to run **on the robot computer**.
 
+Tool version: `0.2.0`
+
 ## Safety
 
+- Confirm the host is a Raspberry Pi 4 Model B from Linux device-tree identity.
 - Do not import `pidog` or construct `Pidog()`.
 - Do not start `python3 -m pidog_mind`.
 - Do not restart existing hardware services.
 - Do not open the live `mind.db`.
 - Do not save camera frames or microphone audio.
-- Stop if temperature, throttling, or unexpected movement appears.
+- Abort if temperature, throttling, undervoltage, or required safety telemetry is unavailable.
+- Piper synthesis is silent only. There is no `say()` fallback.
 
-The runner refuses to collect measurements on a non-Linux host so PC numbers cannot be mistaken for Pi 4 results.
+PC mock tests may run on a development computer. Those tests are not Pi 4 benchmark results.
 
 ## Run on the Pi
 
-Copy this directory to a temporary folder on the Pi. Do not install or upgrade packages for this task.
+From this directory:
 
 ```bash
 cd tools/benchmarks/p0_02
@@ -25,25 +29,23 @@ python3 run_benchmarks.py --all --duration 60 --stabilize 10 --repeats 3
 python3 run_benchmarks.py --scenario K --duration 900 --stabilize 15 --repeats 1
 ```
 
+Default output is `results/<run-id>/` beside these scripts. Each run gets a unique directory. Existing results are not overwritten. Completed scenarios are saved immediately so an interruption still leaves partial files.
+
 `--all` repeats combined scenarios J, K, and L three times when `--repeats 3` is set. The 15-minute run is a separate sustained K test.
 
-Results are written as sanitized JSON under `results/`. Review them before committing. Do not commit raw audio, images, hostnames, or network addresses.
+## Measurement notes
 
-## Scenarios
+- Stabilization, measurement, and cleanup are separate. Workload counters reset after stabilization.
+- Scheduling delay is sampled during the measurement window, together with CPU, memory, temperature, frequency, and throttle telemetry.
+- Camera capture FPS is reported only when a reliable new-frame sequence, timestamp, or callback exists. Polling `Vilib.img` is not treated as capture FPS.
+- Speech listen duration is recorded separately from recognition processing latency. If the recognizer does not expose processing time, that latency is marked unavailable.
+- Dashboard numbers come from a synthetic localhost simulation, not the production debug page.
+- Combined scenarios keep per-workload status: `measured`, `partial`, `unavailable`, `failed`, or `aborted`.
 
-| ID | Workload |
-| --- | --- |
-| A | Idle baseline |
-| B | Camera capture only |
-| C | Frame-difference motion detection |
-| D | Vilib person detection |
-| E | Vilib face tracking |
-| F | Vosk recognition; recognized text discarded |
-| G | Piper synthesis with audio discarded |
-| H | Local dashboard poller on localhost |
-| I | Camera + Vosk |
-| J | Camera + Vosk + dashboard |
-| K | Daily-life mix: capture, person detect, Vosk, dashboard, scratch SQLite |
-| L | High demand: face, Vosk, Piper, dashboard, scratch SQLite |
+## Tests
 
-If a library, camera, or microphone is busy or missing, that scenario is marked unavailable.
+```bash
+python3 -m pytest -q tools/benchmarks/p0_02/tests
+```
+
+These tests use mocks and synthetic inputs. They do not measure Pi 4 performance.

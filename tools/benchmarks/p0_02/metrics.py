@@ -6,7 +6,7 @@ import os
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 def _read_text(path: Path) -> str | None:
@@ -109,6 +109,8 @@ def throttled_hex() -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
+    if result.returncode != 0:
+        return None
     line = (result.stdout or "").strip()
     if "=" in line:
         return line.split("=", 1)[1].strip()
@@ -141,29 +143,45 @@ def summarize(values: list[float]) -> dict[str, float | None]:
 
 
 class Sampler:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        cpu_reader: Callable[[], tuple[list[int], list[list[int]]]] | None = None,
+        mem_reader: Callable[[], dict[str, int]] | None = None,
+        temp_reader: Callable[[], float | None] | None = None,
+        freq_reader: Callable[[], float | None] | None = None,
+        throttle_reader: Callable[[], str | None] | None = None,
+        rss_reader: Callable[[], int | None] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.cpu_reader = cpu_reader or cpu_times
+        self.mem_reader = mem_reader or meminfo
+        self.temp_reader = temp_reader or temperature_c
+        self.freq_reader = freq_reader or cpu_freq_mhz
+        self.throttle_reader = throttle_reader or throttled_hex
+        self.rss_reader = rss_reader or process_rss_kb
+        self.clock = clock or time.monotonic
         self.samples: dict[str, list[float]] = defaultdict(list)
         self.core_samples: list[list[float]] = []
-        self._prev_total, self._prev_cores = cpu_times()
+        self.series: list[dict[str, Any]] = []
+        self._prev_total, self._prev_cores = self.cpu_reader()
         self.errors: list[str] = []
 
     def sample(self) -> dict[str, Any]:
-        total, cores = cpu_times()
+        total, cores = self.cpu_reader()
         cpu = cpu_percent(self._prev_total, total)
         core_pct = [
-            cpu_percent(prev, curr)
-            for prev, curr in zip(self._prev_cores, cores)
+            cpu_percent(prev, curr) for prev, curr in zip(self._prev_cores, cores)
         ]
         self._prev_total, self._prev_cores = total, cores
-        info = meminfo()
+        info = self.mem_reader()
         mem_avail_mb = info.get("MemAvailable", 0) / 1024.0
         swap_used_mb = (info.get("SwapTotal", 0) - info.get("SwapFree", 0)) / 1024.0
-        rss_kb = process_rss_kb()
-        temp = temperature_c()
-        freq = cpu_freq_mhz()
-        throttle = throttled_hex()
+        rss_kb = self.rss_reader()
+        temp = self.temp_reader()
+        freq = self.freq_reader()
+        throttle = self.throttle_reader()
         row = {
-            "t": time.time(),
+            "monotonic_s": self.clock(),
             "cpu_pct": cpu,
             "core_pct": core_pct,
             "mem_available_mb": mem_avail_mb,
@@ -173,6 +191,7 @@ class Sampler:
             "cpu_mhz": freq,
             "throttled": throttle,
         }
+        self.series.append(row)
         self.samples["cpu_pct"].append(cpu)
         self.core_samples.append(core_pct)
         self.samples["mem_available_mb"].append(mem_avail_mb)
