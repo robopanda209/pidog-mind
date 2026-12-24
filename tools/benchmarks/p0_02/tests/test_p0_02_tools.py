@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,8 @@ from fakes import (
     FakeRecognizer,
     FakeSampler,
     FreezeAfterCamera,
+    GatedRecognizer,
+    GatedSynthesizer,
     RecoveringCamera,
     SeqCamera,
     StaticNoSeqCamera,
@@ -600,3 +603,289 @@ def test_dashboard_uses_synthetic_payloads():
     assert snap["synthetic_image_bytes"] > 4
     assert snap["request_count"] >= 1
     assert snap["request_latency_ms"]["n"] >= 1
+
+
+def _drain_gated(entered, release, finished=None) -> None:
+    assert entered.wait(timeout=1.0)
+    release.set()
+    if finished is not None:
+        assert finished.wait(timeout=1.0)
+        finished.clear()
+    entered.clear()
+    release.clear()
+
+
+def test_speech_operation_started_before_measurement_is_excluded():
+    rec = GatedRecognizer()
+    speech = SpeechWorkload(recognizer_factory=lambda: rec)
+    speech.start()
+    assert rec.entered.wait(timeout=1.0)
+    speech.reset_measurement()
+    rec.release.set()
+    rec.entered.clear()
+    rec.release.clear()
+    assert rec.entered.wait(timeout=1.0)
+    speech.freeze_measurement()
+    rec.release.set()
+    speech.stop()
+    snap = speech.snapshot()
+    assert snap["success_count"] == 0
+    assert snap["listen_duration_samples_ms"] == []
+
+
+def test_speech_operation_finishing_after_freeze_is_excluded():
+    rec = GatedRecognizer()
+    speech = SpeechWorkload(recognizer_factory=lambda: rec)
+    speech.start()
+    _drain_gated(rec.entered, rec.release)
+    speech.reset_measurement()
+    assert rec.entered.wait(timeout=1.0)
+    speech.freeze_measurement()
+    rec.release.set()
+    speech.stop()
+    snap = speech.snapshot()
+    assert snap["success_count"] == 0
+    assert snap["listen_duration_samples_ms"] == []
+    assert snap["status"] in {"failed", "unavailable"}
+
+
+def test_speech_exception_after_freeze_does_not_rewrite_measurement():
+    rec = GatedRecognizer()
+    rec.fail_on_close = True
+    speech = SpeechWorkload(recognizer_factory=lambda: rec)
+    speech.operation_completed = threading.Event()
+    speech.start()
+    _drain_gated(rec.entered, rec.release)
+    speech.reset_measurement()
+    assert rec.entered.wait(timeout=1.0)
+    rec.release.set()
+    assert speech.operation_completed.wait(timeout=1.0)
+    speech.freeze_measurement()
+    before = speech.snapshot()
+    assert before["status"] == "measured"
+    rec.entered.clear()
+    rec.release.clear()
+    assert rec.entered.wait(timeout=1.0)
+    speech.stop()
+    after = speech.snapshot()
+    assert after["status"] == "measured"
+    assert after["success_count"] == before["success_count"]
+    assert after["failure_count"] == before["failure_count"]
+    assert after["runtime_failures"] == before["runtime_failures"]
+    assert after["listen_duration_samples_ms"] == before["listen_duration_samples_ms"]
+    assert after["measurement_elapsed_s"] == before["measurement_elapsed_s"]
+    assert after["cleanup_failures"]
+
+
+def test_speech_success_entirely_during_measurement():
+    rec = GatedRecognizer()
+    speech = SpeechWorkload(recognizer_factory=lambda: rec)
+    speech.operation_completed = threading.Event()
+    speech.start()
+    _drain_gated(rec.entered, rec.release)
+    speech.reset_measurement()
+    assert rec.entered.wait(timeout=1.0)
+    rec.release.set()
+    assert speech.operation_completed.wait(timeout=1.0)
+    speech.freeze_measurement()
+    speech.stop()
+    snap = speech.snapshot()
+    assert snap["success_count"] >= 1
+    assert snap["status"] == "measured"
+    assert snap["listen_duration_samples_ms"]
+
+
+def test_piper_operation_started_before_measurement_is_excluded():
+    synth = GatedSynthesizer()
+    piper = PiperWorkload(synthesizer=synth, interval_s=0.01)
+    piper.start()
+    assert synth.entered.wait(timeout=1.0)
+    piper.reset_measurement()
+    synth.release.set()
+    synth.entered.clear()
+    synth.release.clear()
+    assert synth.entered.wait(timeout=1.0)
+    piper.freeze_measurement()
+    synth.release.set()
+    piper.stop()
+    assert piper.snapshot()["success_count"] == 0
+    assert piper.snapshot()["synthesis_latency_samples_ms"] == []
+
+
+def test_piper_operation_finishing_after_freeze_is_excluded():
+    synth = GatedSynthesizer()
+    piper = PiperWorkload(synthesizer=synth, interval_s=0.01)
+    piper.start()
+    _drain_gated(synth.entered, synth.release)
+    piper.reset_measurement()
+    assert synth.entered.wait(timeout=1.0)
+    piper.freeze_measurement()
+    synth.release.set()
+    piper.stop()
+    snap = piper.snapshot()
+    assert snap["success_count"] == 0
+    assert snap["synthesis_latency_samples_ms"] == []
+
+
+def test_piper_exception_after_freeze_does_not_rewrite_measurement():
+    synth = GatedSynthesizer()
+    piper = PiperWorkload(synthesizer=synth, interval_s=0.01)
+    piper.operation_completed = threading.Event()
+    piper.start()
+    _drain_gated(synth.entered, synth.release)
+    piper.reset_measurement()
+    assert synth.entered.wait(timeout=1.0)
+    synth.release.set()
+    assert piper.operation_completed.wait(timeout=1.0)
+    piper.freeze_measurement()
+    before = piper.snapshot()
+    assert before["status"] == "measured"
+    synth.fail = True
+    synth.entered.clear()
+    synth.release.clear()
+    synth.finished.clear()
+    assert synth.entered.wait(timeout=1.0)
+    synth.release.set()
+    assert synth.finished.wait(timeout=1.0)
+    piper.stop()
+    after = piper.snapshot()
+    assert after["status"] == "measured"
+    assert after["success_count"] == before["success_count"]
+    assert after["runtime_failures"] == before["runtime_failures"]
+    assert after["synthesis_latency_samples_ms"] == before["synthesis_latency_samples_ms"]
+    assert after["cleanup_failures"]
+
+
+def test_piper_success_entirely_during_measurement():
+    synth = GatedSynthesizer()
+    piper = PiperWorkload(synthesizer=synth, interval_s=0.01)
+    piper.operation_completed = threading.Event()
+    piper.start()
+    _drain_gated(synth.entered, synth.release)
+    piper.reset_measurement()
+    assert synth.entered.wait(timeout=1.0)
+    synth.release.set()
+    assert piper.operation_completed.wait(timeout=1.0)
+    piper.freeze_measurement()
+    piper.stop()
+    snap = piper.snapshot()
+    assert snap["success_count"] >= 1
+    assert snap["status"] == "measured"
+
+
+def test_dashboard_boundary_and_freeze_behavior():
+    dash = DashboardWorkload(interval_s=0.05, include_image=False)
+    dash.operation_entered = threading.Event()
+    dash.operation_release = threading.Event()
+    dash.operation_completed = threading.Event()
+    dash.operation_finished = threading.Event()
+    dash.start()
+    assert dash.operation_entered.wait(timeout=1.0)
+    dash.reset_measurement()
+    dash.operation_release.set()
+    assert dash.operation_finished.wait(timeout=1.0)
+    dash.operation_entered.clear()
+    dash.operation_release.clear()
+    dash.operation_completed.clear()
+    dash.operation_finished.clear()
+    assert dash.operation_entered.wait(timeout=1.0)
+    dash.freeze_measurement()
+    before = dash.snapshot()
+    dash.operation_release.set()
+    dash.stop()
+    after = dash.snapshot()
+    assert before["success_count"] == 0
+    assert after["success_count"] == 0
+    assert after["status"] == before["status"]
+    assert after["request_latency_samples_ms"] == before["request_latency_samples_ms"]
+
+
+def test_dashboard_success_entirely_during_measurement():
+    dash = DashboardWorkload(interval_s=0.05, include_image=False)
+    dash.operation_entered = threading.Event()
+    dash.operation_release = threading.Event()
+    dash.operation_completed = threading.Event()
+    dash.operation_finished = threading.Event()
+    dash.start()
+    _drain_gated(dash.operation_entered, dash.operation_release, dash.operation_finished)
+    dash.operation_completed.clear()
+    dash.reset_measurement()
+    assert dash.operation_entered.wait(timeout=1.0)
+    dash.operation_release.set()
+    assert dash.operation_completed.wait(timeout=1.0)
+    dash.freeze_measurement()
+    before = dash.snapshot()
+    dash.stop()
+    after = dash.snapshot()
+    assert before["success_count"] >= 1
+    assert before["status"] == "measured"
+    assert after["status"] == "measured"
+    assert after["success_count"] == before["success_count"]
+    assert after["request_latency_samples_ms"] == before["request_latency_samples_ms"]
+
+
+def test_sqlite_boundary_and_freeze_behavior(tmp_path):
+    created: set[Path] = set()
+    sqlite = SqliteWorkload(tmp_path, created)
+    sqlite.operation_entered = threading.Event()
+    sqlite.operation_release = threading.Event()
+    sqlite.operation_completed = threading.Event()
+    sqlite.operation_finished = threading.Event()
+    sqlite.start()
+    assert sqlite.operation_entered.wait(timeout=1.0)
+    sqlite.reset_measurement()
+    sqlite.operation_release.set()
+    assert sqlite.operation_finished.wait(timeout=1.0)
+    sqlite.operation_entered.clear()
+    sqlite.operation_release.clear()
+    sqlite.operation_completed.clear()
+    sqlite.operation_finished.clear()
+    assert sqlite.operation_entered.wait(timeout=1.0)
+    sqlite.freeze_measurement()
+    before = sqlite.snapshot()
+    sqlite.operation_release.set()
+    sqlite.stop()
+    after = sqlite.snapshot()
+    assert before["success_count"] == 0
+    assert after["success_count"] == 0
+    assert after["status"] == before["status"]
+    assert after["transaction_latency_samples_ms"] == before["transaction_latency_samples_ms"]
+
+
+def test_sqlite_success_entirely_during_measurement(tmp_path):
+    created: set[Path] = set()
+    sqlite = SqliteWorkload(tmp_path, created)
+    sqlite.operation_entered = threading.Event()
+    sqlite.operation_release = threading.Event()
+    sqlite.operation_completed = threading.Event()
+    sqlite.operation_finished = threading.Event()
+    sqlite.start()
+    _drain_gated(sqlite.operation_entered, sqlite.operation_release, sqlite.operation_finished)
+    sqlite.operation_completed.clear()
+    sqlite.reset_measurement()
+    assert sqlite.operation_entered.wait(timeout=1.0)
+    sqlite.operation_release.set()
+    assert sqlite.operation_completed.wait(timeout=1.0)
+    sqlite.freeze_measurement()
+    before = sqlite.snapshot()
+    sqlite.stop()
+    after = sqlite.snapshot()
+    assert before["success_count"] >= 1
+    assert before["status"] == "measured"
+    assert after["status"] == "measured"
+    assert after["success_count"] == before["success_count"]
+
+
+def test_cleanup_failure_still_aborts_later_scenarios(tmp_path):
+    result = run_one(
+        "F",
+        duration_s=0.2,
+        stabilize_s=0.05,
+        workdir=tmp_path,
+        factories={"speech": lambda: StuckWorkload()},
+        sampler_factory=FakeSampler,
+        sleeper=lambda _s: None,
+    )
+    assert result["workers_released"] is False
+    assert result["status"] == "aborted"
+    assert result["workloads"][0]["status"] == "measured"

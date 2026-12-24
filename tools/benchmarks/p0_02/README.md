@@ -2,7 +2,7 @@
 
 These scripts measure Pi 4 capacity for Nori. They are meant to run **on the robot computer**.
 
-Tool version: `0.2.2`
+Tool version: `0.2.3`
 
 ## Safety
 
@@ -48,6 +48,19 @@ Default output is `results/<run-id>/` beside these scripts. Each run gets a uniq
 - Run manifests use `completed`, `partial`, `failed`, `aborted`, or `interrupted`, and keep the failure or abort reason.
 - A camera stall is confirmed only from a reliable sequence or timestamp that stops advancing past the stall timeout.
 - Inference latency is reported only from paired start/completion times or a directly reported duration.
+- Speech, Piper, dashboard, and SQLite count an operation only when it starts and finishes inside the measurement window.
+- After freeze, measurement counts, latency samples, errors, duration, and classification stay fixed. Cleanup failures are recorded separately.
+
+## Resume when the Pi 4 is reachable
+
+Do not run these hardware steps until independent review approves the tooling.
+
+1. Restore Pi 4 network access and confirm SSH. Do not use the separate Pi 5 / Hailo computer as a substitute.
+2. Confirm `/proc/device-tree/model` reports Raspberry Pi 4 Model B.
+3. Do not construct `Pidog()`, start the Mind runtime, restart services, move servos, or open live `mind.db`.
+4. Run `python3 inventory.py` and record interfering services without restarting them.
+5. Run scenarios A–L, repeat J/K/L three times, then the 15-minute K run only if temperature and power remain safe.
+6. Copy `results/<run-id>/` back and fill the P0-02 documents from those files only.
 
 ## Tests
 

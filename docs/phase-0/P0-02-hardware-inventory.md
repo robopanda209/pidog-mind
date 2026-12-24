@@ -5,7 +5,7 @@
 | Phase | 0 — Foundation |
 | Task | P0-02 Raspberry Pi 4 Performance Benchmarks |
 | Date | 2026-12-23 |
-| Tooling revision | P0-02 corrections CR-01 through CR-12 |
+| Tooling revision | P0-02 corrections CR-01 through CR-12, remaining measurement-window follow-up |
 | Application source modified | No |
 | Physical movement commanded | No |
 | `Pidog()` instantiated | No |
@@ -80,3 +80,5 @@ When the Pi is reachable, `tools/benchmarks/p0_02/inventory.py` first validates 
 ## 5. Blocker
 
 P0-02 cannot finish until the Pi 4 is reachable over SSH long enough to run the inventory script and the benchmark scenarios. Until then, this document is a blocker record plus the collection method, not a completed hardware inventory.
+
+When connectivity returns, follow the resume steps in [P0-02-performance-benchmarks.md](P0-02-performance-benchmarks.md). Confirm Raspberry Pi 4 Model B identity from the device tree, run `inventory.py` without restarting services, and do not use the separate Pi 5 / Hailo computer as a substitute.

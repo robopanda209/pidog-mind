@@ -195,8 +195,9 @@ def run_one(
         abort_reason = abort_reason or ("workers not released: " + ", ".join(leftovers))
         for snap in snapshots:
             if snap["name"] in leftovers or snap.get("workers_alive"):
-                snap["status"] = "failed"
-                snap["unexpected_termination"] = True
+                failures = list(snap.get("cleanup_failures") or [])
+                failures.append("resources remained active after cleanup")
+                snap["cleanup_failures"] = failures
     status = classify_scenario([snap["status"] for snap in snapshots], aborted=aborted)
     return {
         "scenario": scenario,

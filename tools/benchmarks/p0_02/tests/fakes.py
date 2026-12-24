@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 
@@ -154,6 +155,46 @@ class FakeRecognizer:
         self.closed = True
 
 
+class GatedRecognizer:
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.fail_on_close = False
+        self.closed = False
+        self.calls = 0
+
+    def listen(self, stream: bool = False) -> str:
+        self.calls += 1
+        self.entered.set()
+        self.release.wait(timeout=2.0)
+        if self.closed and self.fail_on_close:
+            raise RuntimeError("listen aborted during cleanup")
+        return "discard me"
+
+    def close(self) -> None:
+        self.closed = True
+        self.release.set()
+
+
+class GatedSynthesizer:
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.fail = False
+        self.calls = 0
+        self.finished = threading.Event()
+
+    def __call__(self, phrase: str) -> int:
+        del phrase
+        self.calls += 1
+        self.entered.set()
+        self.release.wait(timeout=2.0)
+        self.finished.set()
+        if self.fail:
+            raise RuntimeError("synthesis failed")
+        return 16
+
+
 class StuckWorkload(Workload):
     def __init__(self) -> None:
         super().__init__("stuck")
@@ -161,6 +202,10 @@ class StuckWorkload(Workload):
 
     def start(self) -> None:
         self._started = True
+        self.success_count = 1
+
+    def reset_measurement(self) -> None:
+        super().reset_measurement()
         self.success_count = 1
 
     def stop(self) -> None:

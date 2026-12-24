@@ -6,7 +6,7 @@
 | Task | P0-02 Raspberry Pi 4 Performance Benchmarks |
 | Date | 2026-12-23 |
 | Evidence basis | No live Pi 4 measurements |
-| Tooling revision | CR-01 through CR-12 |
+| Tooling revision | CR-01 through CR-12, remaining measurement-window follow-up |
 | Recommendations implemented | No |
 | Task complete | **No** |
 

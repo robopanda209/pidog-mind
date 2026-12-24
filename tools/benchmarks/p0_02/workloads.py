@@ -72,21 +72,78 @@ class Workload:
         self._started = False
         self._measuring = False
         self._frozen = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._window_id = 0
+        self.cleanup_failures: list[str] = []
+        self._frozen_snapshot: dict[str, Any] | None = None
+        self.failure_count = 0
+        self._measure_started_mono: float | None = None
+        self._measure_ended_mono: float | None = None
+        self._clock = time.monotonic
 
     def start(self) -> None:
         self._started = True
 
     def reset_measurement(self) -> None:
-        self.runtime_failures = []
-        self.success_count = 0
-        self.unexpected_termination = False
-        self._measuring = True
-        self._frozen = False
+        with self._lock:
+            self.runtime_failures = []
+            self.success_count = 0
+            self.failure_count = 0
+            self.unexpected_termination = False
+            self._window_id += 1
+            self._measuring = True
+            self._frozen = False
+            self._frozen_snapshot = None
+            self._measure_started_mono = self._clock()
+            self._measure_ended_mono = None
 
     def freeze_measurement(self) -> None:
-        self._measuring = False
-        self._frozen = True
+        with self._lock:
+            self._measuring = False
+            self._frozen = True
+            self._measure_ended_mono = self._clock()
+            self.mark_finished_status()
+            self._frozen_snapshot = self._measurement_snapshot_unlocked()
+
+    def begin_measured_operation(self) -> int | None:
+        with self._lock:
+            if self._measuring and not self._frozen:
+                return self._window_id
+            return None
+
+    def accept_measured_operation(self, token: int | None) -> bool:
+        with self._lock:
+            return (
+                token is not None
+                and self._measuring
+                and not self._frozen
+                and token == self._window_id
+            )
+
+    def record_measured_success(self, token: int | None, on_accept: Callable[[], None] | None = None) -> bool:
+        with self._lock:
+            if (
+                token is None
+                or not self._measuring
+                or self._frozen
+                or token != self._window_id
+            ):
+                return False
+            self.success_count += 1
+            if on_accept is not None:
+                on_accept()
+            return True
+
+    def record_measured_failure(self, token: int | None, reason: str) -> bool:
+        with self._lock:
+            if self._frozen or not self._measuring:
+                self.cleanup_failures.append(reason)
+                return False
+            if token is None or token != self._window_id:
+                return False
+            self.failure_count += 1
+            self.runtime_failures.append(reason)
+            return True
 
     def stop(self) -> None:
         self._stop.set()
@@ -94,8 +151,10 @@ class Workload:
             thread.join(timeout=3.0)
         alive = [thread.name for thread in self._threads if thread.is_alive()]
         if alive:
-            self.unexpected_termination = True
-            self.runtime_failures.append("worker_still_alive:" + ",".join(alive))
+            self.cleanup_failures.append("worker_still_alive:" + ",".join(alive))
+            if not self._frozen:
+                self.unexpected_termination = True
+                self.runtime_failures.append("worker_still_alive:" + ",".join(alive))
 
     def workers_alive(self) -> bool:
         return any(thread.is_alive() for thread in self._threads)
@@ -114,8 +173,7 @@ class Workload:
         else:
             self.status = "unavailable"
 
-    def snapshot(self) -> dict[str, Any]:
-        self.mark_finished_status()
+    def _measurement_snapshot_unlocked(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "kind": self.kind,
@@ -123,9 +181,25 @@ class Workload:
             "startup_failures": list(self.startup_failures),
             "runtime_failures": list(self.runtime_failures),
             "success_count": self.success_count,
+            "failure_count": self.failure_count,
             "unexpected_termination": self.unexpected_termination,
-            "workers_alive": self.workers_alive(),
+            "measurement_elapsed_s": (
+                None
+                if self._measure_started_mono is None or self._measure_ended_mono is None
+                else max(0.0, self._measure_ended_mono - self._measure_started_mono)
+            ),
         }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            if self._frozen and self._frozen_snapshot is not None:
+                data = dict(self._frozen_snapshot)
+            else:
+                self.mark_finished_status()
+                data = self._measurement_snapshot_unlocked()
+        data["cleanup_failures"] = list(self.cleanup_failures)
+        data["workers_alive"] = self.workers_alive()
+        return data
 
 
 def _fingerprint(frame: Any) -> str:
@@ -279,9 +353,14 @@ class CameraWorkload(Workload):
 
     def freeze_measurement(self) -> None:
         with self._lock:
-            super().freeze_measurement()
             self._measure_ended = self.clock()
-            self._final_snapshot = None
+            self._measuring = False
+            self._frozen = True
+            self.mark_finished_status()
+        data = self.snapshot()
+        with self._lock:
+            self._final_snapshot = dict(data)
+            self._frozen_snapshot = dict(data)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -408,7 +487,10 @@ class CameraWorkload(Workload):
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             if self._final_snapshot is not None:
-                return dict(self._final_snapshot)
+                data = dict(self._final_snapshot)
+                data["cleanup_failures"] = list(self.cleanup_failures)
+                data["workers_alive"] = self.workers_alive()
+                return data
             data = super().snapshot()
             ended = self._measure_ended or self._measure_started
             elapsed = max(0.001, ended - self._measure_started) if self._measure_started else None
@@ -462,10 +544,12 @@ class SpeechWorkload(Workload):
         super().__init__("speech:vosk")
         self.recognizer_factory = recognizer_factory
         self.clock = clock or time.monotonic
+        self._clock = self.clock
         self.listen_durations_ms: list[float] = []
         self.recognition_latencies_ms: list[float] = []
         self.recognition_latency_available = False
         self._recognizer = None
+        self.operation_completed: threading.Event | None = None
 
     def start(self) -> None:
         try:
@@ -492,20 +576,23 @@ class SpeechWorkload(Workload):
 
     def _loop(self) -> None:
         while not self._stop.is_set():
+            token = self.begin_measured_operation()
             started = self.clock()
             try:
                 result = self._recognizer.listen(stream=False)
                 listen_ms = (self.clock() - started) * 1000.0
                 del result
-                if self._measuring:
-                    self.success_count += 1
+                def _accept() -> None:
                     self.listen_durations_ms.append(listen_ms)
                     processing = getattr(self._recognizer, "last_recognition_latency_s", None)
                     if processing is not None:
                         self.recognition_latency_available = True
                         self.recognition_latencies_ms.append(float(processing) * 1000.0)
+
+                if self.record_measured_success(token, _accept) and self.operation_completed is not None:
+                    self.operation_completed.set()
             except Exception as exc:
-                self.runtime_failures.append(type(exc).__name__)
+                self.record_measured_failure(token, type(exc).__name__)
                 time.sleep(0.2)
 
     def stop(self) -> None:
@@ -523,21 +610,40 @@ class SpeechWorkload(Workload):
                 pass
         super().stop()
 
+    def freeze_measurement(self) -> None:
+        super().freeze_measurement()
+        with self._lock:
+            if self._frozen_snapshot is not None:
+                self._frozen_snapshot.update(
+                    {
+                        "listen_duration_ms": summarize(list(self.listen_durations_ms)),
+                        "listen_duration_samples_ms": list(self.listen_durations_ms),
+                        "recognition_processing_latency_ms": (
+                            summarize(list(self.recognition_latencies_ms))
+                            if self.recognition_latency_available
+                            else None
+                        ),
+                        "recognition_processing_latency_available": self.recognition_latency_available,
+                        "recognition_processing_samples_ms": list(self.recognition_latencies_ms),
+                    }
+                )
+
     def snapshot(self) -> dict[str, Any]:
         data = super().snapshot()
-        data.update(
-            {
-                "listen_duration_ms": summarize(self.listen_durations_ms),
-                "listen_duration_samples_ms": list(self.listen_durations_ms),
-                "recognition_processing_latency_ms": (
-                    summarize(self.recognition_latencies_ms)
-                    if self.recognition_latency_available
-                    else None
-                ),
-                "recognition_processing_latency_available": self.recognition_latency_available,
-                "recognition_processing_samples_ms": list(self.recognition_latencies_ms),
-            }
-        )
+        if "listen_duration_ms" not in data:
+            data.update(
+                {
+                    "listen_duration_ms": summarize(self.listen_durations_ms),
+                    "listen_duration_samples_ms": list(self.listen_durations_ms),
+                    "recognition_processing_latency_ms": (
+                        summarize(self.recognition_latencies_ms)
+                        if self.recognition_latency_available
+                        else None
+                    ),
+                    "recognition_processing_latency_available": self.recognition_latency_available,
+                    "recognition_processing_samples_ms": list(self.recognition_latencies_ms),
+                }
+            )
         return data
 
 
@@ -557,10 +663,12 @@ class PiperWorkload(Workload):
         self.phrase = phrase
         self.synthesizer = synthesizer
         self.clock = clock or time.monotonic
+        self._clock = self.clock
         self.piper_bin = piper_bin
         self.model_path = model_path
         self.interval_s = interval_s
         self.latencies_ms: list[float] = []
+        self.operation_completed: threading.Event | None = None
 
     def _resolve(self) -> tuple[str, Path]:
         model = self.model_path
@@ -618,25 +726,40 @@ class PiperWorkload(Workload):
 
     def _loop(self) -> None:
         while not self._stop.is_set():
+            token = self.begin_measured_operation()
             started = self.clock()
             try:
                 self._synthesize_once()
-                if self._measuring:
-                    self.success_count += 1
-                    self.latencies_ms.append((self.clock() - started) * 1000.0)
+                latency_ms = (self.clock() - started) * 1000.0
+                if self.record_measured_success(token, lambda: self.latencies_ms.append(latency_ms)):
+                    if self.operation_completed is not None:
+                        self.operation_completed.set()
             except Exception as exc:
-                self.runtime_failures.append(type(exc).__name__)
+                self.record_measured_failure(token, type(exc).__name__)
             self._stop.wait(self.interval_s)
+
+    def freeze_measurement(self) -> None:
+        super().freeze_measurement()
+        with self._lock:
+            if self._frozen_snapshot is not None:
+                self._frozen_snapshot.update(
+                    {
+                        "synthesis_latency_ms": summarize(list(self.latencies_ms)),
+                        "synthesis_latency_samples_ms": list(self.latencies_ms),
+                        "speaker_playback": False,
+                    }
+                )
 
     def snapshot(self) -> dict[str, Any]:
         data = super().snapshot()
-        data.update(
-            {
-                "synthesis_latency_ms": summarize(self.latencies_ms),
-                "synthesis_latency_samples_ms": list(self.latencies_ms),
-                "speaker_playback": False,
-            }
-        )
+        if "synthesis_latency_ms" not in data:
+            data.update(
+                {
+                    "synthesis_latency_ms": summarize(self.latencies_ms),
+                    "synthesis_latency_samples_ms": list(self.latencies_ms),
+                    "speaker_playback": False,
+                }
+            )
         return data
 
 
@@ -704,12 +827,17 @@ class DashboardWorkload(Workload):
         self.interval_s = interval_s
         self.include_image = include_image
         self.clock = clock or time.monotonic
+        self._clock = self.clock
         self.request_latencies_ms: list[float] = []
         self.request_count = 0
         self.failures = 0
         self._server: ThreadingHTTPServer | None = None
         self.image_content_type = ""
         self.image_bytes = 0
+        self.operation_entered: threading.Event | None = None
+        self.operation_release: threading.Event | None = None
+        self.operation_completed: threading.Event | None = None
+        self.operation_finished: threading.Event | None = None
 
     def start(self) -> None:
         image_payload, content_type = encode_synthetic_image()
@@ -723,7 +851,12 @@ class DashboardWorkload(Workload):
                 return
 
             def do_GET(self) -> None:  # noqa: N802
+                token = owner.begin_measured_operation()
                 started = owner.clock()
+                if owner.operation_entered is not None:
+                    owner.operation_entered.set()
+                if owner.operation_release is not None:
+                    owner.operation_release.wait(timeout=2.0)
                 try:
                     if self.path.startswith("/camera.jpg"):
                         payload = image_payload
@@ -737,13 +870,20 @@ class DashboardWorkload(Workload):
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
-                    if owner._measuring:
+                    latency_ms = (owner.clock() - started) * 1000.0
+
+                    def _accept() -> None:
                         owner.request_count += 1
-                        owner.success_count += 1
-                        owner.request_latencies_ms.append((owner.clock() - started) * 1000.0)
+                        owner.request_latencies_ms.append(latency_ms)
+
+                    if owner.record_measured_success(token, _accept) and owner.operation_completed is not None:
+                        owner.operation_completed.set()
                 except Exception as exc:
-                    owner.failures += 1
-                    owner.runtime_failures.append(type(exc).__name__)
+                    if owner.record_measured_failure(token, type(exc).__name__):
+                        owner.failures += 1
+                finally:
+                    if owner.operation_finished is not None:
+                        owner.operation_finished.set()
 
         try:
             server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -772,13 +912,14 @@ class DashboardWorkload(Workload):
 
         while not self._stop.is_set():
             started = self.clock()
+            token = self.begin_measured_operation()
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=2).read()
                 if self.include_image:
                     urllib.request.urlopen(f"http://127.0.0.1:{port}/camera.jpg", timeout=2).read()
             except Exception as exc:
-                self.failures += 1
-                self.runtime_failures.append(type(exc).__name__)
+                if self.record_measured_failure(token, type(exc).__name__):
+                    self.failures += 1
             delay = self.interval_s - (self.clock() - started)
             if delay > 0:
                 self._stop.wait(delay)
@@ -790,21 +931,40 @@ class DashboardWorkload(Workload):
             self._server.server_close()
         super().stop()
 
+    def freeze_measurement(self) -> None:
+        super().freeze_measurement()
+        with self._lock:
+            if self._frozen_snapshot is not None:
+                self._frozen_snapshot.update(
+                    {
+                        "simulated": True,
+                        "production_dashboard": False,
+                        "interval_s": self.interval_s,
+                        "request_count": self.request_count,
+                        "failures": self.failures,
+                        "request_latency_ms": summarize(list(self.request_latencies_ms)),
+                        "request_latency_samples_ms": list(self.request_latencies_ms),
+                        "synthetic_image_bytes": self.image_bytes,
+                        "synthetic_image_content_type": self.image_content_type,
+                    }
+                )
+
     def snapshot(self) -> dict[str, Any]:
         data = super().snapshot()
-        data.update(
-            {
-                "simulated": True,
-                "production_dashboard": False,
-                "interval_s": self.interval_s,
-                "request_count": self.request_count,
-                "failures": self.failures,
-                "request_latency_ms": summarize(self.request_latencies_ms),
-                "request_latency_samples_ms": list(self.request_latencies_ms),
-                "synthetic_image_bytes": self.image_bytes,
-                "synthetic_image_content_type": self.image_content_type,
-            }
-        )
+        if "request_count" not in data:
+            data.update(
+                {
+                    "simulated": True,
+                    "production_dashboard": False,
+                    "interval_s": self.interval_s,
+                    "request_count": self.request_count,
+                    "failures": self.failures,
+                    "request_latency_ms": summarize(self.request_latencies_ms),
+                    "request_latency_samples_ms": list(self.request_latencies_ms),
+                    "synthetic_image_bytes": self.image_bytes,
+                    "synthetic_image_content_type": self.image_content_type,
+                }
+            )
         return data
 
 
@@ -821,8 +981,13 @@ class SqliteWorkload(Workload):
         self.directory = directory
         self.created_files = created_files
         self.clock = clock or time.monotonic
+        self._clock = self.clock
         self.path: Path | None = None
         self.latencies_ms: list[float] = []
+        self.operation_entered: threading.Event | None = None
+        self.operation_release: threading.Event | None = None
+        self.operation_completed: threading.Event | None = None
+        self.operation_finished: threading.Event | None = None
 
     def start(self) -> None:
         try:
@@ -847,18 +1012,27 @@ class SqliteWorkload(Workload):
 
     def _loop(self) -> None:
         while not self._stop.is_set():
+            token = self.begin_measured_operation()
             started = self.clock()
+            if self.operation_entered is not None:
+                self.operation_entered.set()
+            if self.operation_release is not None:
+                self.operation_release.wait(timeout=2.0)
             try:
                 conn = sqlite3.connect(self.path)
                 conn.execute("INSERT INTO events(t, kind) VALUES (?, ?)", (time.time(), "bench"))
                 conn.execute("SELECT COUNT(*) FROM events").fetchone()
                 conn.commit()
                 conn.close()
-                if self._measuring:
-                    self.success_count += 1
-                    self.latencies_ms.append((self.clock() - started) * 1000.0)
+                latency_ms = (self.clock() - started) * 1000.0
+                if self.record_measured_success(token, lambda: self.latencies_ms.append(latency_ms)):
+                    if self.operation_completed is not None:
+                        self.operation_completed.set()
             except Exception as exc:
-                self.runtime_failures.append(type(exc).__name__)
+                self.record_measured_failure(token, type(exc).__name__)
+            finally:
+                if self.operation_finished is not None:
+                    self.operation_finished.set()
             self._stop.wait(0.25)
 
     def stop(self) -> None:
@@ -866,14 +1040,26 @@ class SqliteWorkload(Workload):
         if self.path is not None:
             remove_scratch_database(self.path, self.created_files)
 
+    def freeze_measurement(self) -> None:
+        super().freeze_measurement()
+        with self._lock:
+            if self._frozen_snapshot is not None:
+                self._frozen_snapshot.update(
+                    {
+                        "transaction_latency_ms": summarize(list(self.latencies_ms)),
+                        "transaction_latency_samples_ms": list(self.latencies_ms),
+                    }
+                )
+
     def snapshot(self) -> dict[str, Any]:
         data = super().snapshot()
-        data.update(
-            {
-                "transaction_latency_ms": summarize(self.latencies_ms),
-                "transaction_latency_samples_ms": list(self.latencies_ms),
-            }
-        )
+        if "transaction_latency_ms" not in data:
+            data.update(
+                {
+                    "transaction_latency_ms": summarize(self.latencies_ms),
+                    "transaction_latency_samples_ms": list(self.latencies_ms),
+                }
+            )
         return data
 
 

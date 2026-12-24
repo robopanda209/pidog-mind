@@ -7,7 +7,7 @@
 | Date | 2026-12-23 |
 | Measurements collected on Pi 4 | **None** |
 | PC results substituted | **No** |
-| Tooling revision | CR-01 through CR-12, targeted follow-up |
+| Tooling revision | CR-01 through CR-12, remaining measurement-window follow-up |
 | Task complete | **No** |
 
 The live robot computer was unreachable. See [P0-02-hardware-inventory.md](P0-02-hardware-inventory.md). This document records the corrected method, the scenarios that could not be run, and the unavailable measurements. It does not present Windows or other PC timings as Pi 4 capacity.
@@ -38,6 +38,8 @@ Planned procedure, once the Pi is reachable and the corrections are approved:
 14. Aggregate run status is `completed`, `partial`, `failed`, `aborted`, or `interrupted`. Failure and abort reasons are preserved. The finalizer cannot overwrite a more accurate terminal status.
 15. A camera stall is confirmed only when a reliable sequence or timestamp stops advancing past the stall timeout. Unchanged image content alone is not treated as a confirmed freeze.
 16. Inference latency requires paired start/completion times or a directly reported duration. Inspecting already-completed results is not inference timing.
+17. Speech, Piper, dashboard, and SQLite count an operation only when it starts and finishes inside the active measurement window. Operations that cross stabilization or cleanup are excluded.
+18. After freeze, success counts, failure counts, latency samples, measurement errors, measurement duration, and workload classification stay fixed. Cleanup failures are recorded separately and do not rewrite those frozen values.
 
 If the Mind service already holds the camera or microphone, camera and speech scenarios must be marked unavailable or measured only if those devices can be opened without stopping the service. This task is not allowed to restart hardware services.
 
@@ -102,7 +104,7 @@ Repeatability, environmental notes, and the 15-minute thermal curve are also una
 
 ## 4. Tooling validation on the audit PC
 
-Mock-based regression tests live in `tools/benchmarks/p0_02/tests/`. They cover hardware identity, partial scenario failure, duplicate camera frames, failed synthesis, output preservation, stabilization exclusion, worker cleanup, thermal and power abort, missing telemetry, and scratch-database protection.
+Mock-based regression tests live in `tools/benchmarks/p0_02/tests/`. They cover hardware identity, partial scenario failure, duplicate camera frames, failed synthesis, output preservation, stabilization exclusion, worker cleanup, thermal and power abort, missing telemetry, scratch-database protection, and measurement-window boundaries for speech, Piper, dashboard, and SQLite.
 
 `inventory.py` and `run_benchmarks.py` still refuse to collect Pi measurements on this Windows PC. That check is not a performance result.
 
@@ -118,6 +120,23 @@ Mock-based regression tests live in `tools/benchmarks/p0_02/tests/`. They cover 
 - No images or recordings were retained
 - No live hardware benchmark was run during this correction pass
 
-## 6. Completion status
+## 6. Resume P0-02 when the Pi 4 is reachable
+
+Do these steps only after independent review approves the tooling corrections. Do not start live benchmarks before that approval.
+
+1. Confirm the robot computer is powered and on the LAN. From the audit PC, ping the last recorded address and try SSH. If the name does not resolve, use the last recorded LAN address. If both fail, stop and record the blocker again. Do not substitute the separate Pi 5 / Hailo computer.
+2. Open an SSH session to the Pi 4. Confirm Linux device-tree identity reports Raspberry Pi 4 Model B:
+   `tr -d '\0' </proc/device-tree/model`
+3. Confirm this task still does not construct `Pidog()`, start `python3 -m pidog_mind`, restart hardware services, move servos, or open the live `mind.db`.
+4. Copy or pull `tools/benchmarks/p0_02/` onto the Pi 4. Run the mock tests only if a Python test environment is already present. Do not install packages for this task.
+5. From `tools/benchmarks/p0_02/`, run `python3 inventory.py` and save the JSON. Record interfering services. Do not restart them.
+6. If the Mind service already holds the camera or microphone, mark those scenarios unavailable unless the devices can be opened without stopping the service.
+7. Run a short identity and safety check with scenario A. Abort if temperature, throttle, or required telemetry is missing.
+8. Run scenarios A through L with `--duration 60 --stabilize 10`. Repeat J, K, and L three times with `--repeats 3`.
+9. If temperature, power, and device access remain safe, run the sustained K workload for 15 minutes.
+10. Copy the unique `results/<run-id>/` directory back to the audit PC. Fill the measurement table from those files only. Do not present PC timings as Pi 4 results.
+11. Update the three P0-02 documents with the live inventory, measurements, and recommendations. Keep PR #2 unmerged until that evidence is reviewed.
+
+## 7. Completion status
 
 P0-02 is **blocked**. Idle, individual, combined, and sustained Pi 4 performance have not been measured. The task must be resumed on the reachable Pi only after independent review of these tooling corrections. Do not treat this document as a capacity baseline.
